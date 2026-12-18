@@ -1,0 +1,5610 @@
+package com.fantikolistik;
+
+import com.fantikolistik.command.ModCommands;
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.impl.CrosshairHud;
+import com.fantikolistik.feature.impl.MainMenu;
+import com.fantikolistik.gui.ClickGuiScreen;
+import com.fantikolistik.gui.MenuScreen;
+import com.fantikolistik.update.Updater;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+import net.fabricmc.fabric.api.client.screen.v1.Screens;
+import net.minecraft.client.gui.screen.TitleScreen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.text.Text;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.Screen;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+public class FantikolistikClient implements ClientModInitializer {
+	public static final String MOD_ID = "fantikolistik";
+	public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+
+	@Override
+	public void onInitializeClient() {
+		FeatureManager.init();
+		ModCommands.register();
+		ClientTickEvents.END_CLIENT_TICK.register(FantikolistikClient::tick);
+		HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
+			MinecraftClient mc = MinecraftClient.getInstance();
+			if (mc.player == null || mc.world == null || mc.options.hudHidden) return;
+			for (Feature f : FeatureManager.ALL) {
+				if (f.enabled) f.onHud(ctx);
+			}
+		});
+		// Ванильный прицел скрывается, когда включён наш (Crosshair)
+		HudElementRegistry.replaceElement(VanillaHudElements.CROSSHAIR, original -> (ctx, tickCounter) -> {
+			if (!CrosshairHud.hidesVanilla()) original.render(ctx, tickCounter);
+		});
+		// Своё главное меню вместо стандартного
+		ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
+			if (!(screen instanceof TitleScreen)) return;
+			if (MainMenu.active()) {
+				client.execute(() -> {
+					if (client.currentScreen instanceof TitleScreen) client.setScreen(new MenuScreen());
+				});
+			} else if (MainMenu.featureOn()) {
+				Screens.getButtons(screen).add(ButtonWidget.builder(Text.literal("Fantikolistik menu"), b -> {
+					MainMenu.useOriginal = false;
+					client.setScreen(new MenuScreen());
+				}).dimensions(4, 4, 110, 20).build());
+			}
+		});
+		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+			for (Feature f : FeatureManager.ALL) {
+				if (f.enabled) f.onShutdown();
+			}
+			FeatureManager.save();
+			Updater.applyPending();
+		});
+		LOGGER.info("Fantikolistik загружен. Меню: {}", FeatureManager.MENU.display());
+	}
+
+	private static void tick(MinecraftClient mc) {
+		long window = mc.getWindow().getHandle();
+		Screen screen = mc.currentScreen;
+
+		// Кнопка меню (по умолчанию Shift+X)
+		if (FeatureManager.MENU.pressedEdge(window)) {
+			if (screen == null && mc.player != null) {
+				mc.setScreen(new ClickGuiScreen(null));
+			} else if (screen instanceof ClickGuiScreen gui && !gui.isListening()) {
+				gui.close();
+			}
+		}
+
+		// Бинды функций работают только когда нет открытых экранов
+		for (Feature f : FeatureManager.ALL) {
+			boolean edge = f.bind.pressedEdge(window);
+			if (edge && screen == null && mc.player != null && mc.world != null) {
+				f.onPress();
+			}
+		}
+
+		if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
+		for (Feature f : FeatureManager.ALL) {
+			if (f.enabled || f.action) f.onTick();
+		}
+	}
+}
+
+package com.fantikolistik.util;
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+
+public final class Targets {
+	private static final MinecraftClient mc = MinecraftClient.getInstance();
+
+	private Targets() {}
+
+	/** Расстояние от глаз до ближайшей точки хитбокса (так считается досягаемость). */
+	public static double reachDist(Entity e) {
+		Vec3d eye = mc.player.getEyePos();
+		Box b = e.getBoundingBox();
+		double x = MathHelper.clamp(eye.x, b.minX, b.maxX);
+		double y = MathHelper.clamp(eye.y, b.minY, b.maxY);
+		double z = MathHelper.clamp(eye.z, b.minZ, b.maxZ);
+		return eye.distanceTo(new Vec3d(x, y, z));
+	}
+
+	public static LivingEntity nearest(double reach, boolean players, boolean mobs) {
+		return nearest(reach, players, mobs, true);
+	}
+
+	public static LivingEntity nearest(double reach, boolean players, boolean mobs, boolean walls) {
+		LivingEntity best = null;
+		double bestDist = Double.MAX_VALUE;
+		for (Entity e : mc.world.getEntities()) {
+			if (!(e instanceof LivingEntity le)) continue;
+			if (le == mc.player || !le.isAlive() || le instanceof ArmorStandEntity || Friends.skip(le)) continue;
+			if (le instanceof PlayerEntity pl) {
+				if (!players || pl.isSpectator()) continue;
+			} else if (!mobs) {
+				continue;
+			}
+			if (!walls && !mc.player.canSee(le)) continue;
+			double d = reachDist(le);
+			if (d <= reach && d < bestDist) {
+				bestDist = d;
+				best = le;
+			}
+		}
+		return best;
+	}
+
+	public static PlayerEntity nearestPlayer(double range) {
+		PlayerEntity best = null;
+		double bestDist = Double.MAX_VALUE;
+		for (PlayerEntity p : mc.world.getPlayers()) {
+			if (p == mc.player || !p.isAlive() || p.isSpectator() || Friends.skip(p)) continue;
+			double d = mc.player.distanceTo(p);
+			if (d <= range && d < bestDist) {
+				bestDist = d;
+				best = p;
+			}
+		}
+		return best;
+	}
+}
+
+package com.fantikolistik.util;
+
+import net.minecraft.client.gui.DrawContext;
+
+public final class Ui {
+	private Ui() {}
+
+	/** Прямоугольник со скруглёнными углами (радиус 1 px). */
+	public static void rrect(DrawContext ctx, int x, int y, int w, int h, int color) {
+		ctx.fill(x + 1, y, x + w - 1, y + h, color);
+		ctx.fill(x, y + 1, x + 1, y + h - 1, color);
+		ctx.fill(x + w - 1, y + 1, x + w, y + h - 1, color);
+	}
+
+	public static int alpha(int rgb, int a) {
+		return (a << 24) | (rgb & 0xFFFFFF);
+	}
+
+	public static int lerp(int c1, int c2, double t) {
+		int r = (int) (((c1 >> 16) & 255) * (1 - t) + ((c2 >> 16) & 255) * t);
+		int g = (int) (((c1 >> 8) & 255) * (1 - t) + ((c2 >> 8) & 255) * t);
+		int b = (int) ((c1 & 255) * (1 - t) + (c2 & 255) * t);
+		return (r << 16) | (g << 8) | b;
+	}
+
+	/** HSV -> RGB (h, s, v в диапазоне 0..1). */
+	public static int hsv(double h, double s, double v) {
+		h = h - Math.floor(h);
+		double c = v * s, x = c * (1 - Math.abs((h * 6) % 2 - 1)), m = v - c;
+		double r, g, b;
+		int i = (int) (h * 6);
+		switch (i) {
+			case 0 -> { r = c; g = x; b = 0; }
+			case 1 -> { r = x; g = c; b = 0; }
+			case 2 -> { r = 0; g = c; b = x; }
+			case 3 -> { r = 0; g = x; b = c; }
+			case 4 -> { r = x; g = 0; b = c; }
+			default -> { r = c; g = 0; b = x; }
+		}
+		return (((int) ((r + m) * 255)) << 16) | (((int) ((g + m) * 255)) << 8) | (int) ((b + m) * 255);
+	}
+}
+
+package com.fantikolistik.util;
+
+import com.fantikolistik.FantikolistikClient;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.impl.FriendsFeature;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.PlayerEntity;
+
+public final class Friends {
+	private static final Set<String> NAMES = new LinkedHashSet<>();
+	private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("fantikolistik-friends.json");
+	private static boolean loaded;
+
+	private Friends() {}
+
+	private static void ensure() {
+		if (loaded) return;
+		loaded = true;
+		try {
+			if (Files.exists(FILE)) {
+				JsonArray arr = JsonParser.parseString(Files.readString(FILE)).getAsJsonArray();
+				for (JsonElement e : arr) NAMES.add(e.getAsString().toLowerCase(Locale.ROOT));
+			}
+		} catch (Exception e) {
+			FantikolistikClient.LOGGER.warn("Не удалось прочитать друзей", e);
+		}
+	}
+
+	private static void save() {
+		try {
+			JsonArray arr = new JsonArray();
+			for (String n : NAMES) arr.add(n);
+			Files.writeString(FILE, arr.toString());
+		} catch (Exception e) {
+			FantikolistikClient.LOGGER.warn("Не удалось сохранить друзей", e);
+		}
+	}
+
+	public static boolean add(String name) {
+		ensure();
+		boolean r = NAMES.add(name.toLowerCase(Locale.ROOT));
+		save();
+		return r;
+	}
+
+	public static boolean remove(String name) {
+		ensure();
+		boolean r = NAMES.remove(name.toLowerCase(Locale.ROOT));
+		save();
+		return r;
+	}
+
+	public static List<String> list() {
+		ensure();
+		return new ArrayList<>(NAMES);
+	}
+
+	public static boolean isFriend(String name) {
+		ensure();
+		return NAMES.contains(name.toLowerCase(Locale.ROOT));
+	}
+
+	/** true, если эту сущность нельзя трогать (она друг и функция Friends включена). */
+	public static boolean skip(Entity e) {
+		if (!(e instanceof PlayerEntity pl)) return false;
+		FriendsFeature f = FeatureManager.find(FriendsFeature.class);
+		if (f == null || !f.enabled) return false;
+		return isFriend(pl.getName().getString());
+	}
+}
+
+package com.fantikolistik.util;
+
+import com.fantikolistik.feature.Setting;
+
+/** Позиция HUD: отрицательное значение = отступ от правого/нижнего края экрана. */
+public final class Hud {
+	private Hud() {}
+
+	public static int x(Setting s, int screenW) {
+		int v = s.asInt();
+		return v < 0 ? screenW + v : v;
+	}
+
+	public static int y(Setting s, int screenH) {
+		int v = s.asInt();
+		return v < 0 ? screenH + v : v;
+	}
+}
+
+package com.fantikolistik.util;
+
+import net.minecraft.client.MinecraftClient;
+
+/** Берёт предмет из хотбара, держит кнопку "использовать" пока предмет не будет съеден, и возвращает слот. */
+public class UseHold {
+	private static final MinecraftClient mc = MinecraftClient.getInstance();
+	private int stage;
+	private int timer;
+	private int prev;
+
+	public boolean active() {
+		return stage != 0;
+	}
+
+	public void start(int slot) {
+		prev = InvUtil.selected();
+		InvUtil.select(slot);
+		mc.options.useKey.setPressed(true);
+		stage = 1;
+		timer = 0;
+	}
+
+	public void tick() {
+		if (stage == 0) return;
+		timer++;
+		boolean using = mc.player.isUsingItem();
+		if (stage == 1) {
+			if (using) stage = 2;
+			else if (timer > 10) stop();
+		} else if (!using || timer > 90) {
+			stop();
+		}
+	}
+
+	public void stop() {
+		if (stage == 0) return;
+		mc.options.useKey.setPressed(false);
+		if (mc.player != null) InvUtil.select(prev);
+		stage = 0;
+	}
+}
+
+package com.fantikolistik.util;
+
+import com.fantikolistik.FantikolistikClient;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import net.fabricmc.loader.api.FabricLoader;
+
+public final class WaypointStore {
+	public record Waypoint(String name, double x, double y, double z, String dim) {}
+
+	private static final List<Waypoint> LIST = new ArrayList<>();
+	private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("fantikolistik-waypoints.json");
+	private static boolean loaded;
+
+	private WaypointStore() {}
+
+	private static void ensure() {
+		if (loaded) return;
+		loaded = true;
+		try {
+			if (Files.exists(FILE)) {
+				JsonArray arr = JsonParser.parseString(Files.readString(FILE)).getAsJsonArray();
+				for (JsonElement e : arr) {
+					JsonObject o = e.getAsJsonObject();
+					LIST.add(new Waypoint(o.get("name").getAsString(), o.get("x").getAsDouble(), o.get("y").getAsDouble(),
+							o.get("z").getAsDouble(), o.get("dim").getAsString()));
+				}
+			}
+		} catch (Exception e) {
+			FantikolistikClient.LOGGER.warn("Не удалось прочитать точки", e);
+		}
+	}
+
+	private static void save() {
+		try {
+			JsonArray arr = new JsonArray();
+			for (Waypoint w : LIST) {
+				JsonObject o = new JsonObject();
+				o.addProperty("name", w.name());
+				o.addProperty("x", w.x());
+				o.addProperty("y", w.y());
+				o.addProperty("z", w.z());
+				o.addProperty("dim", w.dim());
+				arr.add(o);
+			}
+			Files.writeString(FILE, arr.toString());
+		} catch (Exception e) {
+			FantikolistikClient.LOGGER.warn("Не удалось сохранить точки", e);
+		}
+	}
+
+	public static List<Waypoint> all() {
+		ensure();
+		return new ArrayList<>(LIST);
+	}
+
+	public static void add(Waypoint w) {
+		ensure();
+		LIST.removeIf(o -> o.name().equalsIgnoreCase(w.name()));
+		LIST.add(w);
+		save();
+	}
+
+	public static boolean remove(String name) {
+		ensure();
+		boolean r = LIST.removeIf(o -> o.name().equalsIgnoreCase(name));
+		save();
+		return r;
+	}
+}
+
+package com.fantikolistik.util;
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.util.math.Vec3d;
+
+/** Проекция точки мира на масштабированный экран (приблизительная). */
+public final class Projector {
+	private Projector() {}
+
+	/** Возвращает {x, y} на экране или null, если точка позади камеры / вне разумных пределов. */
+	public static int[] project(Vec3d pos) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (mc.player == null) return null;
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		double yaw = Math.toRadians(mc.player.getYaw());
+		double pitch = Math.toRadians(mc.player.getPitch());
+		Vec3d f = new Vec3d(-Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
+		Vec3d r = new Vec3d(-Math.cos(yaw), 0, -Math.sin(yaw));
+		Vec3d u = r.crossProduct(f);
+		double focal = (H / 2.0) / Math.tan(Math.toRadians(mc.options.getFov().getValue()) / 2.0);
+		Vec3d d = pos.subtract(mc.player.getEyePos());
+		double fz = d.dotProduct(f);
+		if (fz < 0.1) return null;
+		double sx = W / 2.0 + d.dotProduct(r) / fz * focal;
+		double sy = H / 2.0 - d.dotProduct(u) / fz * focal;
+		if (Math.abs(sx) > 5000 || Math.abs(sy) > 5000) return null;
+		return new int[]{(int) sx, (int) sy};
+	}
+}
+
+package com.fantikolistik.util;
+
+import java.util.function.Predicate;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.item.ItemStack;
+import net.minecraft.network.packet.c2s.play.UpdateSelectedSlotC2SPacket;
+import net.minecraft.registry.Registries;
+
+public final class InvUtil {
+	private static final MinecraftClient mc = MinecraftClient.getInstance();
+
+	private InvUtil() {}
+
+	/** Слот хотбара 0..8 или -1. */
+	public static int findHotbar(Predicate<ItemStack> test) {
+		for (int i = 0; i < 9; i++) {
+			if (test.test(mc.player.getInventory().getStack(i))) return i;
+		}
+		return -1;
+	}
+
+	/** Номер слота в экране инвентаря игрока (9..35 основной, 36..44 хотбар) или -1. */
+	public static int findScreenSlot(Predicate<ItemStack> test) {
+		for (int i = 0; i < 36; i++) {
+			if (test.test(mc.player.getInventory().getStack(i))) return i < 9 ? 36 + i : i;
+		}
+		return -1;
+	}
+
+	public static int selected() {
+		return mc.player.getInventory().getSelectedSlot();
+	}
+
+	/** Меняет слот хотбара и сразу сообщает серверу. */
+	public static void select(int slot) {
+		if (slot < 0 || slot > 8 || slot == selected()) return;
+		mc.player.getInventory().setSelectedSlot(slot);
+		mc.player.networkHandler.sendPacket(new UpdateSelectedSlotC2SPacket(slot));
+	}
+
+	public static boolean isSpear(ItemStack stack) {
+		return !stack.isEmpty() && idPath(stack).endsWith("_spear");
+	}
+
+	public static String idPath(ItemStack stack) {
+		return Registries.ITEM.getId(stack.getItem()).getPath();
+	}
+}
+
+package com.fantikolistik.util;
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.particle.ParticleEffect;
+import net.minecraft.particle.ParticleTypes;
+
+/** Набор частиц для визуальных эффектов. */
+public final class Fx {
+	public static final String[] NAMES = {"Crit", "Magic", "Heart", "Flame", "Star", "Totem", "Soul", "Snow", "Ash"};
+
+	private Fx() {}
+
+	private static ParticleEffect effect(int i) {
+		return switch (Math.max(0, Math.min(NAMES.length - 1, i))) {
+			case 0 -> ParticleTypes.CRIT;
+			case 1 -> ParticleTypes.ENCHANTED_HIT;
+			case 2 -> ParticleTypes.HEART;
+			case 3 -> ParticleTypes.FLAME;
+			case 4 -> ParticleTypes.END_ROD;
+			case 5 -> ParticleTypes.TOTEM_OF_UNDYING;
+			case 6 -> ParticleTypes.SOUL_FIRE_FLAME;
+			case 7 -> ParticleTypes.SNOWFLAKE;
+			default -> ParticleTypes.WHITE_ASH;
+		};
+	}
+
+	public static void spawn(int style, double x, double y, double z, double vx, double vy, double vz) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (mc.world == null) return;
+		mc.world.addParticleClient(effect(style), x, y, z, vx, vy, vz);
+	}
+}
+
+package com.fantikolistik.util;
+
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+
+public final class Aim {
+	private Aim() {}
+
+	public static float[] rotationTo(Vec3d from, Vec3d to) {
+		double dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+		float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+		float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+		return new float[]{yaw, pitch};
+	}
+
+	/** Плавно поворачивает игрока к нужным углам. */
+	public static void turn(ClientPlayerEntity p, float[] rot, double smooth, double maxStep) {
+		float dYaw = MathHelper.wrapDegrees(rot[0] - p.getYaw());
+		float dPitch = rot[1] - p.getPitch();
+		float step = (float) maxStep;
+		p.setYaw(p.getYaw() + MathHelper.clamp(dYaw * (float) smooth, -step, step));
+		p.setPitch(MathHelper.clamp(p.getPitch() + MathHelper.clamp(dPitch * (float) smooth, -step, step), -90f, 90f));
+	}
+
+	public static double angleTo(ClientPlayerEntity p, float[] rot) {
+		float dYaw = MathHelper.wrapDegrees(rot[0] - p.getYaw());
+		float dPitch = rot[1] - p.getPitch();
+		return Math.sqrt(dYaw * dYaw + dPitch * dPitch);
+	}
+}
+
+package com.fantikolistik.gui;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Hud;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.text.Text;
+import org.lwjgl.glfw.GLFW;
+
+/** Перетаскивай подписи HUD мышкой. Реальный HUD под ними двигается сразу. */
+public class HudEditorScreen extends Screen {
+	private final Screen parent;
+	private Feature dragging;
+	private int offX, offY;
+	private boolean prevL;
+
+	public HudEditorScreen(Screen parent) {
+		super(Text.literal("HUD editor"));
+		this.parent = parent;
+		prevL = GLFW.glfwGetMouseButton(win(), 0) == GLFW.GLFW_PRESS;
+	}
+
+	private static long win() {
+		return MinecraftClient.getInstance().getWindow().getHandle();
+	}
+
+	@Override
+	public boolean shouldPause() {
+		return false;
+	}
+
+	@Override
+	public void close() {
+		MinecraftClient.getInstance().setScreen(parent);
+	}
+
+	@Override
+	public void removed() {
+		FeatureManager.save();
+	}
+
+	private static boolean movable(Feature f) {
+		return f.enabled && f.find("X") != null && f.find("Y") != null;
+	}
+
+	@Override
+	public void render(DrawContext ctx, int mx, int my, float delta) {
+		boolean l = GLFW.glfwGetMouseButton(win(), 0) == GLFW.GLFW_PRESS;
+		boolean press = l && !prevL;
+		prevL = l;
+		TextRenderer tr = MinecraftClient.getInstance().textRenderer;
+
+		if (press) {
+			dragging = null;
+			for (int i = FeatureManager.ALL.size() - 1; i >= 0; i--) {
+				Feature f = FeatureManager.ALL.get(i);
+				if (!movable(f)) continue;
+				int x = Hud.x(f.find("X"), width), y = Hud.y(f.find("Y"), height);
+				int w = tr.getWidth(f.name) + 8;
+				if (mx >= x && mx < x + w && my >= y && my < y + 12) {
+					dragging = f;
+					offX = mx - x;
+					offY = my - y;
+					break;
+				}
+			}
+		}
+		if (!l && dragging != null) {
+			FeatureManager.save();
+			dragging = null;
+		}
+		if (l && dragging != null) {
+			Setting sx = dragging.find("X"), sy = dragging.find("Y");
+			sx.value = Math.max(sx.min, Math.min(sx.max, mx - offX));
+			sy.value = Math.max(sy.min, Math.min(sy.max, my - offY));
+		}
+
+		ctx.fill(0, 0, width, 16, 0x90000000);
+		ctx.drawTextWithShadow(tr, "HUD editor: перетаскивай подписи мышкой, ESC - сохранить и выйти", 6, 4, 0xFFFFFFFF);
+		for (Feature f : FeatureManager.ALL) {
+			if (!movable(f)) continue;
+			int x = Hud.x(f.find("X"), width), y = Hud.y(f.find("Y"), height);
+			int w = tr.getWidth(f.name) + 8;
+			ctx.fill(x, y, x + w, y + 12, f == dragging ? 0xC0B44CFF : 0x80B44CFF);
+			ctx.drawTextWithShadow(tr, f.name, x + 4, y + 2, 0xFFFFFFFF);
+		}
+	}
+}
+
+package com.fantikolistik.gui;
+
+import net.minecraft.client.gl.RenderPipelines;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.util.Identifier;
+
+/**
+ * Видео-фон: кадры лежат в листах textures/gui/menu/sheetN.png (5x5 кадров по 384x216).
+ * Воспроизведение идёт вперёд-назад (бесшовная петля).
+ */
+public final class VideoBackground {
+	private static final int FRAMES = 96, FW = 384, FH = 216, COLS = 5, ROWS = 5, PER = COLS * ROWS, SHEETS = 4;
+	private static final Identifier[] IDS = new Identifier[SHEETS];
+
+	static {
+		for (int i = 0; i < SHEETS; i++) IDS[i] = Identifier.of("fantikolistik", "textures/gui/menu/sheet" + i + ".png");
+	}
+
+	private VideoBackground() {}
+
+	public static void draw(DrawContext ctx, int W, int H, double fps) {
+		int loop = 2 * (FRAMES - 1);
+		int step = (int) ((long) (System.nanoTime() / 1e9 * fps) % loop);
+		int idx = step < FRAMES ? step : loop - step;
+		int sheet = idx / PER, cell = idx % PER;
+		int col = cell % COLS, row = cell / COLS;
+		// берём кадр с отступом в 1 px, чтобы фильтрация не цепляла соседние кадры
+		ctx.drawTexture(RenderPipelines.GUI_TEXTURED, IDS[sheet], 0, 0,
+				(float) (col * FW + 1), (float) (row * FH + 1), W, H, FW - 2, FH - 2, FW * COLS, FH * ROWS);
+	}
+}
+
+package com.fantikolistik.gui;
+
+import com.fantikolistik.feature.impl.GuiTheme;
+import com.fantikolistik.feature.impl.MainMenu;
+import com.fantikolistik.util.Ui;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.screen.TitleScreen;
+import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
+import net.minecraft.client.gui.screen.option.OptionsScreen;
+import net.minecraft.client.gui.screen.world.SelectWorldScreen;
+import net.minecraft.text.Text;
+import org.lwjgl.glfw.GLFW;
+
+/** Главное меню с видео-фоном (оформление как у популярных визуальных клиентов). */
+public class MenuScreen extends Screen {
+	private boolean prevL;
+
+	public MenuScreen() {
+		super(Text.literal("Fantikolistik"));
+		prevL = GLFW.glfwGetMouseButton(MinecraftClient.getInstance().getWindow().getHandle(), 0) == GLFW.GLFW_PRESS;
+	}
+
+	@Override
+	public boolean shouldCloseOnEsc() {
+		return false;
+	}
+
+	private static boolean hit(int mx, int my, int x, int y, int w, int h) {
+		return mx >= x && mx < x + w && my >= y && my < y + h;
+	}
+
+	/** Открывает экран Mod Menu, если он установлен (через рефлексию, без жёсткой зависимости). */
+	private void openMods() {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (FabricLoader.getInstance().isModLoaded("modmenu")) {
+			try {
+				Class<?> c = Class.forName("com.terraformersmc.modmenu.gui.ModsScreen");
+				Object o = c.getConstructor(Screen.class).newInstance(this);
+				mc.setScreen((Screen) o);
+				return;
+			} catch (Throwable ignored) {
+				// упадём в наше меню
+			}
+		}
+		mc.setScreen(new ClickGuiScreen(this));
+	}
+
+	@Override
+	public void render(DrawContext ctx, int mx, int my, float delta) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		TextRenderer tr = mc.textRenderer;
+		int W = this.width, H = this.height;
+		int accent = GuiTheme.accentColor();
+
+		boolean l = GLFW.glfwGetMouseButton(mc.getWindow().getHandle(), 0) == GLFW.GLFW_PRESS;
+		boolean click = l && !prevL;
+		prevL = l;
+
+		// фон
+		ctx.fill(0, 0, W, H, 0xFF05070D);
+		if (MainMenu.videoOn()) VideoBackground.draw(ctx, W, H, 8.0 * MainMenu.speedValue());
+		ctx.fill(0, 0, W, H, ((int) (MainMenu.dimValue() * 255) << 24));
+
+		// заголовок
+		String title = "Fantikolistik";
+		int ty = H / 2 - 78;
+		ctx.drawTextWithShadow(tr, title, (W - tr.getWidth(title)) / 2, ty, accent);
+		String sub = "Спасибо за использование Fantikolistik";
+		ctx.drawTextWithShadow(tr, sub, (W - tr.getWidth(sub)) / 2, ty + 14, 0xFFB0B0C0);
+
+		// кнопки
+		boolean mods = FabricLoader.getInstance().isModLoaded("modmenu");
+		String[] labels = {"Одиночная игра", "Мультиплеер", mods ? "Моды" : "Fantikolistik", "Настройки"};
+		int bw = Math.min(190, W - 40), bh = 22, gap = 6;
+		int bx = (W - bw) / 2, by = ty + 36;
+		for (int i = 0; i < labels.length; i++) {
+			int yy = by + i * (bh + gap);
+			boolean hov = hit(mx, my, bx, yy, bw, bh);
+			Ui.rrect(ctx, bx, yy, bw, bh, hov ? Ui.alpha(accent, 0x70) : 0xC014141C);
+			ctx.drawTextWithShadow(tr, labels[i], (W - tr.getWidth(labels[i])) / 2, yy + 7, 0xFFFFFFFF);
+			if (hov && click) {
+				switch (i) {
+					case 0 -> mc.setScreen(new SelectWorldScreen(this));
+					case 1 -> mc.setScreen(new MultiplayerScreen(this));
+					case 2 -> openMods();
+					default -> mc.setScreen(new OptionsScreen(this, mc.options));
+				}
+			}
+		}
+
+		// выход
+		int ew = Math.min(120, W - 40);
+		int ex = (W - ew) / 2, ey = by + labels.length * (bh + gap) + 6;
+		boolean exHov = hit(mx, my, ex, ey, ew, 20);
+		Ui.rrect(ctx, ex, ey, ew, 20, exHov ? 0x80FF3355 : 0xC014141C);
+		String exit = "Выйти";
+		ctx.drawTextWithShadow(tr, exit, (W - tr.getWidth(exit)) / 2, ey + 6, 0xFFFF6677);
+		if (exHov && click) mc.scheduleStop();
+
+		// "Оригинальное меню"
+		String orig = "Оригинальное меню";
+		boolean oHov = hit(mx, my, 6, 6, tr.getWidth(orig) + 4, 12);
+		ctx.drawTextWithShadow(tr, orig, 8, 8, oHov ? 0xFFFFFFFF : 0xFFB0B0C0);
+		if (oHov && click) {
+			MainMenu.useOriginal = true;
+			mc.setScreen(new TitleScreen());
+		}
+
+		String ver = "Fantikolistik " + FabricLoader.getInstance().getModContainer("fantikolistik")
+				.map(c -> c.getMetadata().getVersion().getFriendlyString()).orElse("");
+		ctx.drawTextWithShadow(tr, ver, 8, H - 14, 0xFF7A7A90);
+	}
+}
+
+package com.fantikolistik.gui.theme;
+
+import com.fantikolistik.feature.impl.GuiTheme;
+
+public final class ThemeColors {
+	private ThemeColors() {}
+
+	public static int accent() {
+		return GuiTheme.accentColor();
+	}
+}
+
+package com.fantikolistik.gui;
+
+import com.fantikolistik.feature.Bind;
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.feature.impl.GuiTheme;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.text.Text;
+import org.lwjgl.glfw.GLFW;
+
+/**
+ * Полупрозрачное меню на почти весь экран.
+ * Ввод читается напрямую через GLFW, поэтому не зависит от изменений API экранов.
+ */
+public class ClickGuiScreen extends Screen {
+	private int ACCENT = 0xFFB44CFF;
+	private static final int WHITE = 0xFFFFFFFF;
+	private static final int TEXT = 0xFFE8E8F0;
+	private static final int DIM = 0xFF9A9AB0;
+	private static final int GREEN = 0xFF55FF77;
+	private static final int RED = 0xFFFF5566;
+
+	private static final int ROW = 11;
+	private static final int CARD_W = 118;
+
+	private final Screen parent;
+	private Feature.Category tab = Feature.Category.COMBAT;
+
+	private Feature listening;
+	private boolean listeningMenu;
+
+	private boolean prevL, prevR;
+	private final boolean[] prevKeys = new boolean[GLFW.GLFW_KEY_LAST + 1];
+	private final boolean[] prevMouse = new boolean[8];
+
+	private String hoverDesc = "";
+	private int scroll;
+	private int contentH;
+
+	public ClickGuiScreen(Screen parent) {
+		super(Text.literal("Fantikolistik"));
+		this.parent = parent;
+		syncPrev();
+	}
+
+	public boolean isListening() {
+		return listening != null || listeningMenu;
+	}
+
+	private static long win() {
+		return MinecraftClient.getInstance().getWindow().getHandle();
+	}
+
+	private static boolean mouse(long w, int b) {
+		return GLFW.glfwGetMouseButton(w, b) == GLFW.GLFW_PRESS;
+	}
+
+	private void syncPrev() {
+		long w = win();
+		prevL = mouse(w, 0);
+		prevR = mouse(w, 1);
+		for (int k = GLFW.GLFW_KEY_SPACE; k <= GLFW.GLFW_KEY_LAST; k++) {
+			prevKeys[k] = GLFW.glfwGetKey(w, k) == GLFW.GLFW_PRESS;
+		}
+		for (int b = 0; b < prevMouse.length; b++) prevMouse[b] = mouse(w, b);
+	}
+
+	@Override
+	public boolean shouldPause() {
+		return false;
+	}
+
+	@Override
+	public boolean shouldCloseOnEsc() {
+		return !isListening();
+	}
+
+	@Override
+	public void close() {
+		MinecraftClient.getInstance().setScreen(parent);
+	}
+
+	@Override
+	public void removed() {
+		FeatureManager.save();
+	}
+
+	private static int tint(int argb, int alpha) {
+		return (alpha << 24) | (argb & 0x00FFFFFF);
+	}
+
+	private static boolean hit(int mx, int my, int x, int y, int w, int h) {
+		return mx >= x && mx < x + w && my >= y && my < y + h;
+	}
+
+	/** Ждём нажатия клавиши/кнопки мыши для бинда. */
+	private void capture(long w) {
+		boolean done = false;
+		for (int k = GLFW.GLFW_KEY_SPACE; k <= GLFW.GLFW_KEY_LAST; k++) {
+			boolean d = GLFW.glfwGetKey(w, k) == GLFW.GLFW_PRESS;
+			if (d && !prevKeys[k] && !done) {
+				if (k == GLFW.GLFW_KEY_LEFT_SHIFT || k == GLFW.GLFW_KEY_RIGHT_SHIFT) {
+					// Shift сам по себе не бинд: ждём вторую клавишу (Shift+X)
+				} else {
+					done = true;
+					applyBind(k, Bind.shiftDown(w), k == GLFW.GLFW_KEY_ESCAPE);
+				}
+			}
+			prevKeys[k] = d;
+		}
+		for (int b = 0; b < prevMouse.length; b++) {
+			boolean d = mouse(w, b);
+			if (d && !prevMouse[b] && !done) {
+				done = true;
+				applyBind(1000 + b, Bind.shiftDown(w), false);
+			}
+			prevMouse[b] = d;
+		}
+	}
+
+	private void applyBind(int code, boolean shift, boolean cancel) {
+		Bind target = listeningMenu ? FeatureManager.MENU : (listening != null ? listening.bind : null);
+		if (target != null && !cancel) {
+			if (code == GLFW.GLFW_KEY_BACKSPACE || code == GLFW.GLFW_KEY_DELETE) {
+				if (listeningMenu) {
+					target.code = GLFW.GLFW_KEY_X;
+					target.shift = true;
+				} else {
+					target.code = -1;
+					target.shift = false;
+				}
+			} else {
+				target.code = code;
+				target.shift = shift;
+			}
+			FeatureManager.save();
+		}
+		listening = null;
+		listeningMenu = false;
+		syncPrev();
+	}
+
+	private int cardHeight(Feature f) {
+		return 3 + 13 + ROW + f.settings.size() * ROW + 3;
+	}
+
+	@Override
+	public void render(DrawContext ctx, int mx, int my, float delta) {
+		long w = win();
+		boolean l = mouse(w, 0), r = mouse(w, 1);
+		boolean clickL = l && !prevL, clickR = r && !prevR;
+		prevL = l;
+		prevR = r;
+		if (isListening()) {
+			capture(w);
+			clickL = false;
+			clickR = false;
+		}
+
+		ACCENT = GuiTheme.accentColor();
+		int bgAlpha = GuiTheme.alpha();
+		TextRenderer tr = MinecraftClient.getInstance().textRenderer;
+		int W = this.width, H = this.height, m = 10;
+		hoverDesc = "";
+
+		// фон
+		ctx.fill(m, m, W - m, H - m, (bgAlpha << 24) | 0x101018);
+		ctx.fill(m, m, W - m, m + 2, ACCENT);
+
+		// заголовок и вкладки
+		ctx.drawTextWithShadow(tr, "Fantikolistik", m + 8, m + 9, ACCENT);
+		int tx = m + 8 + tr.getWidth("Fantikolistik") + 16;
+		for (Feature.Category c : Feature.Category.values()) {
+			int tw = tr.getWidth(c.label) + 10;
+			boolean sel = c == tab;
+			boolean hov = hit(mx, my, tx, m + 5, tw, 16);
+			ctx.fill(tx, m + 5, tx + tw, m + 21, sel ? tint(ACCENT, 0xC0) : (hov ? tint(ACCENT, 0x60) : 0x60202030));
+			ctx.drawTextWithShadow(tr, c.label, tx + 5, m + 9, sel ? WHITE : DIM);
+			if (clickL && hov) { tab = c; scroll = 0; }
+			tx += tw + 3;
+		}
+
+		// карточки функций (с прокруткой)
+		int left = m + 8, top = m + 30, gap = 6;
+		int viewTop = top, viewBottom = H - m - 32;
+		int viewH = viewBottom - viewTop;
+		int availW = W - 2 * m - 30;
+		int cols = Math.max(1, (availW + gap) / (CARD_W + gap));
+		int col = 0, x = left, y = top - scroll, rowH = 0;
+		int cmy = (my >= viewTop && my < viewBottom) ? my : -10000;
+		ctx.enableScissor(m + 2, viewTop, W - m - 2, viewBottom);
+		for (Feature f : FeatureManager.in(tab)) {
+			int h = cardHeight(f);
+			if (col >= cols) {
+				col = 0;
+				x = left;
+				y += rowH + gap;
+				rowH = 0;
+			}
+			drawCard(ctx, tr, f, x, y, h, mx, cmy, clickL, clickR);
+			x += CARD_W + gap;
+			col++;
+			rowH = Math.max(rowH, h);
+		}
+		contentH = (y + rowH) - (top - scroll);
+		ctx.disableScissor();
+
+		// прокрутка: стрелки ВВЕРХ/ВНИЗ, PgUp/PgDn или кнопки справа
+		int maxScroll = Math.max(0, contentH - viewH);
+		if (maxScroll > 0) {
+			int bx = W - m - 16;
+			boolean upHov = hit(mx, my, bx, viewTop, 12, 12);
+			boolean downHov = hit(mx, my, bx, viewBottom - 12, 12, 12);
+			ctx.fill(bx, viewTop, bx + 12, viewTop + 12, upHov ? tint(ACCENT, 0xA0) : 0x60202030);
+			ctx.fill(bx, viewBottom - 12, bx + 12, viewBottom, downHov ? tint(ACCENT, 0xA0) : 0x60202030);
+			ctx.drawTextWithShadow(tr, "^", bx + 4, viewTop + 2, WHITE);
+			ctx.drawTextWithShadow(tr, "v", bx + 4, viewBottom - 10, WHITE);
+			if (l && upHov) scroll -= 6;
+			if (l && downHov) scroll += 6;
+			if (!isListening()) {
+				if (GLFW.glfwGetKey(w, GLFW.GLFW_KEY_UP) == GLFW.GLFW_PRESS) scroll -= 6;
+				if (GLFW.glfwGetKey(w, GLFW.GLFW_KEY_DOWN) == GLFW.GLFW_PRESS) scroll += 6;
+				if (GLFW.glfwGetKey(w, GLFW.GLFW_KEY_PAGE_UP) == GLFW.GLFW_PRESS) scroll -= 30;
+				if (GLFW.glfwGetKey(w, GLFW.GLFW_KEY_PAGE_DOWN) == GLFW.GLFW_PRESS) scroll += 30;
+			}
+			int trackTop = viewTop + 14, trackBottom = viewBottom - 14;
+			int trackH = trackBottom - trackTop;
+			int thumbH = Math.max(12, trackH * viewH / contentH);
+			int thumbY = trackTop + (trackH - thumbH) * Math.max(0, Math.min(maxScroll, scroll)) / maxScroll;
+			ctx.fill(bx + 4, thumbY, bx + 8, thumbY + thumbH, tint(ACCENT, 0xC0));
+		}
+		scroll = Math.max(0, Math.min(maxScroll, scroll));
+
+		// нижняя панель
+		int by = H - m - 14;
+		String menuText = "Menu key: " + (listeningMenu ? "press a key..." : FeatureManager.MENU.display());
+		int mw = tr.getWidth(menuText) + 10;
+		boolean menuHov = hit(mx, my, m + 8, by - 2, mw, 12);
+		ctx.fill(m + 8, by - 2, m + 8 + mw, by + 10, menuHov ? tint(ACCENT, 0x60) : 0x60202030);
+		ctx.drawTextWithShadow(tr, menuText, m + 13, by, listeningMenu ? ACCENT : TEXT);
+		if (menuHov && clickL) {
+			listeningMenu = true;
+			listening = null;
+			syncPrev();
+		}
+		if (menuHov && clickR) {
+			FeatureManager.MENU.code = GLFW.GLFW_KEY_X;
+			FeatureManager.MENU.shift = true;
+			FeatureManager.save();
+		}
+		String heText = "HUD editor";
+		int hw = tr.getWidth(heText) + 10;
+		int hx = m + 8 + mw + 6;
+		boolean heHov = hit(mx, my, hx, by - 2, hw, 12);
+		ctx.fill(hx, by - 2, hx + hw, by + 10, heHov ? tint(ACCENT, 0x60) : 0x60202030);
+		ctx.drawTextWithShadow(tr, heText, hx + 5, by, TEXT);
+		if (heHov && clickL) {
+			MinecraftClient.getInstance().setScreen(new HudEditorScreen(this));
+		}
+		String hint = "LMB: toggle/change  RMB: clear/decrease  UP/DOWN: scroll  ESC: close";
+		ctx.drawTextWithShadow(tr, hint, W - m - 8 - tr.getWidth(hint), by, DIM);
+		if (!hoverDesc.isEmpty()) {
+			ctx.drawTextWithShadow(tr, hoverDesc, m + 8, by - 14, TEXT);
+		}
+	}
+
+	private void drawCard(DrawContext ctx, TextRenderer tr, Feature f, int x, int y, int h,
+						  int mx, int my, boolean clickL, boolean clickR) {
+		ctx.fill(x, y, x + CARD_W, y + h, 0x90202030);
+		ctx.fill(x, y, x + 2, y + h, f.action ? ACCENT : (f.enabled ? GREEN : 0xFF404058));
+
+		// заголовок: клик = включить/выключить (или выполнить действие)
+		int hy = y + 3;
+		boolean hov = hit(mx, my, x, hy, CARD_W, 13);
+		if (hov) {
+			ctx.fill(x + 2, hy, x + CARD_W, hy + 13, 0x30FFFFFF);
+			hoverDesc = f.name + ": " + f.description;
+		}
+		ctx.drawTextWithShadow(tr, f.name, x + 6, hy + 3, WHITE);
+		String st = f.action ? "RUN" : (f.enabled ? "ON" : "OFF");
+		int stColor = f.action ? ACCENT : (f.enabled ? GREEN : RED);
+		ctx.drawTextWithShadow(tr, st, x + CARD_W - 5 - tr.getWidth(st), hy + 3, stColor);
+		if (hov && clickL) f.onPress();
+
+		// бинд
+		int by = hy + 13;
+		boolean bhov = hit(mx, my, x, by, CARD_W, ROW);
+		if (bhov) ctx.fill(x + 2, by, x + CARD_W, by + ROW, 0x30FFFFFF);
+		boolean thisListening = listening == f;
+		String bt = "Bind: " + (thisListening ? "press a key..." : f.bind.display());
+		ctx.drawTextWithShadow(tr, bt, x + 6, by + 2, thisListening ? ACCENT : DIM);
+		if (bhov && clickL) {
+			listening = f;
+			listeningMenu = false;
+			syncPrev();
+		}
+		if (bhov && clickR) {
+			f.bind.code = -1;
+			f.bind.shift = false;
+			FeatureManager.save();
+		}
+
+		// настройки
+		int sy = by + ROW;
+		for (Setting s : f.settings) {
+			boolean shov = hit(mx, my, x, sy, CARD_W, ROW);
+			if (shov) ctx.fill(x + 2, sy, x + CARD_W, sy + ROW, 0x30FFFFFF);
+			String label = s.name + ": ";
+			ctx.drawTextWithShadow(tr, label, x + 6, sy + 2, DIM);
+			int vc = s.bool ? (s.on() ? GREEN : RED) : TEXT;
+			ctx.drawTextWithShadow(tr, s.display(), x + 6 + tr.getWidth(label), sy + 2, vc);
+			if (shov && clickL) { s.adjust(1); FeatureManager.save(); }
+			if (shov && clickR) { s.adjust(-1); FeatureManager.save(); }
+			sy += ROW;
+		}
+	}
+}
+
+package com.fantikolistik.feature;
+
+import org.lwjgl.glfw.GLFW;
+
+/** Бинд: код >= 1000 означает кнопку мыши (код - 1000), -1 = не назначен. */
+public class Bind {
+	public int code;
+	public boolean shift;
+	private boolean was;
+
+	public Bind(int code, boolean shift) {
+		this.code = code;
+		this.shift = shift;
+	}
+
+	public static boolean isDown(long window, int code) {
+		if (code < 0) return false;
+		if (code >= 1000) return GLFW.glfwGetMouseButton(window, code - 1000) == GLFW.GLFW_PRESS;
+		return GLFW.glfwGetKey(window, code) == GLFW.GLFW_PRESS;
+	}
+
+	public static boolean shiftDown(long window) {
+		return GLFW.glfwGetKey(window, GLFW.GLFW_KEY_LEFT_SHIFT) == GLFW.GLFW_PRESS
+				|| GLFW.glfwGetKey(window, GLFW.GLFW_KEY_RIGHT_SHIFT) == GLFW.GLFW_PRESS;
+	}
+
+	/** true один раз в момент нажатия. */
+	public boolean pressedEdge(long window) {
+		if (code < 0) {
+			was = false;
+			return false;
+		}
+		boolean down = isDown(window, code) && (!shift || shiftDown(window));
+		boolean edge = down && !was;
+		was = down;
+		return edge;
+	}
+
+	public String display() {
+		if (code < 0) return "NONE";
+		return (shift ? "SHIFT+" : "") + keyName(code);
+	}
+
+	public static String keyName(int code) {
+		if (code < 0) return "NONE";
+		if (code >= 1000) {
+			return switch (code - 1000) {
+				case 0 -> "LMB";
+				case 1 -> "RMB";
+				case 2 -> "MMB";
+				default -> "MOUSE" + (code - 999);
+			};
+		}
+		if ((code >= 65 && code <= 90) || (code >= 48 && code <= 57)) return String.valueOf((char) code);
+		if (code >= 290 && code <= 314) return "F" + (code - 289);
+		return switch (code) {
+			case 32 -> "SPACE";
+			case 257 -> "ENTER";
+			case 258 -> "TAB";
+			case 259 -> "BACKSPACE";
+			case 260 -> "INSERT";
+			case 261 -> "DELETE";
+			case 262 -> "RIGHT";
+			case 263 -> "LEFT";
+			case 264 -> "DOWN";
+			case 265 -> "UP";
+			case 266 -> "PGUP";
+			case 267 -> "PGDN";
+			case 268 -> "HOME";
+			case 269 -> "END";
+			case 280 -> "CAPS";
+			case 341, 345 -> "CTRL";
+			case 342, 346 -> "ALT";
+			case 96 -> "`";
+			case 45 -> "-";
+			case 61 -> "=";
+			case 91 -> "[";
+			case 93 -> "]";
+			case 59 -> ";";
+			case 39 -> "'";
+			case 44 -> ",";
+			case 46 -> ".";
+			case 47 -> "/";
+			case 92 -> "\\";
+			default -> "KEY" + code;
+		};
+	}
+}
+
+package com.fantikolistik.feature;
+
+import com.fantikolistik.FantikolistikClient;
+import com.fantikolistik.feature.impl.*;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Stream;
+import net.fabricmc.loader.api.FabricLoader;
+import org.lwjgl.glfw.GLFW;
+
+public final class FeatureManager {
+	public static final List<Feature> ALL = new ArrayList<>();
+	/** Кнопка меню по умолчанию: Shift + X */
+	public static final Bind MENU = new Bind(GLFW.GLFW_KEY_X, true);
+
+	private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("fantikolistik.json");
+
+	private FeatureManager() {}
+
+	public static void init() {
+		// Combat
+		ALL.add(new AutoTotem());
+		ALL.add(new KillAura());
+		ALL.add(new AutoSpear());
+		ALL.add(new AutoCrystal());
+		ALL.add(new AutoMace());
+		ALL.add(new AutoGap());
+		ALL.add(new AutoWeapon());
+		ALL.add(new AutoPvp());
+		ALL.add(new Criticals());
+		ALL.add(new WindBoost());
+		ALL.add(new BowAim());
+		ALL.add(new FriendsFeature());
+		ALL.add(new AutoLog());
+		ALL.add(new TotemPops());
+		// Utility
+		ALL.add(new AutoSprint());
+		ALL.add(new Fullbright());
+		ALL.add(new PlayerEsp());
+		ALL.add(new AutoArmor());
+		ALL.add(new PearlThrow());
+		ALL.add(new AutoEat());
+		ALL.add(new AutoTool());
+		ALL.add(new AutoUpdate());
+		ALL.add(new AutoFish());
+		ALL.add(new ChestStealer());
+		ALL.add(new AutoRespawn());
+		ALL.add(new ChatTweaks());
+		ALL.add(new ElytraSwap());
+		ALL.add(new InventorySort());
+		ALL.add(new ProfilesFeature());
+		ALL.add(new AntiAfk());
+		// Movement
+		ALL.add(new AutoJump());
+		ALL.add(new AutoWalk());
+		ALL.add(new AutoSneak());
+		ALL.add(new Speed());
+		ALL.add(new HighJump());
+		ALL.add(new Glide());
+		ALL.add(new Step());
+		ALL.add(new Fly());
+		ALL.add(new ElytraBoost());
+		ALL.add(new Scaffold());
+		ALL.add(new Parkour());
+		// Render
+		ALL.add(new ItemEsp());
+		ALL.add(new Zoom());
+		ALL.add(new CoordsHud());
+		ALL.add(new InfoHud());
+		ALL.add(new ArmorHud());
+		ALL.add(new TargetHud());
+		ALL.add(new ModuleList());
+		// Visuals
+		ALL.add(new CrosshairHud());
+		ALL.add(new Keystrokes());
+		ALL.add(new PotionsHud());
+		ALL.add(new KeybindsHud());
+		ALL.add(new ItemCounter());
+		ALL.add(new SessionTimer());
+		ALL.add(new TracerLines());
+		ALL.add(new JumpCircles());
+		ALL.add(new HitParticles());
+		ALL.add(new ChinaHat());
+		ALL.add(new Trail());
+		ALL.add(new ScopeOverlay());
+		ALL.add(new Nametags());
+		ALL.add(new DamageNumbers());
+		ALL.add(new WaypointsHud());
+		ALL.add(new Radar());
+		ALL.add(new HitSounds());
+		ALL.add(new GuiTheme());
+		ALL.add(new WatermarkHud());
+		ALL.add(new InventoryHud());
+		ALL.add(new SkyTint());
+		ALL.add(new SkyCrystals());
+		ALL.add(new AmbientParticles());
+		ALL.add(new MainMenu());
+		loadFrom(FILE, false);
+	}
+
+	public static List<Feature> in(Feature.Category c) {
+		List<Feature> out = new ArrayList<>();
+		for (Feature f : ALL) if (f.category == c) out.add(f);
+		return out;
+	}
+
+	public static <T extends Feature> T find(Class<T> c) {
+		for (Feature f : ALL) if (c.isInstance(f)) return c.cast(f);
+		return null;
+	}
+
+	public static void save() {
+		saveTo(FILE, false);
+	}
+
+	// ---------- профили ----------
+
+	public static Path profilesDir() {
+		return FabricLoader.getInstance().getConfigDir().resolve("fantikolistik-profiles");
+	}
+
+	public static boolean validName(String n) {
+		return n != null && n.matches("[A-Za-z0-9_-]{1,32}");
+	}
+
+	public static boolean saveProfile(String name) {
+		if (!validName(name)) return false;
+		try {
+			Files.createDirectories(profilesDir());
+			saveTo(profilesDir().resolve(name + ".json"), true);
+			return true;
+		} catch (Exception e) {
+			return false;
+		}
+	}
+
+	public static boolean loadProfile(String name) {
+		if (!validName(name)) return false;
+		Path p = profilesDir().resolve(name + ".json");
+		if (!Files.exists(p)) return false;
+		loadFrom(p, true);
+		save();
+		return true;
+	}
+
+	public static List<String> listProfiles() {
+		List<String> out = new ArrayList<>();
+		try {
+			if (Files.isDirectory(profilesDir())) {
+				try (Stream<Path> s = Files.list(profilesDir())) {
+					s.forEach(p -> {
+						String n = p.getFileName().toString();
+						if (n.endsWith(".json")) out.add(n.substring(0, n.length() - 5));
+					});
+				}
+			}
+		} catch (Exception ignored) {
+		}
+		Collections.sort(out);
+		return out;
+	}
+
+	// ---------- чтение / запись ----------
+
+	private static void saveTo(Path file, boolean profile) {
+		try {
+			JsonObject root = new JsonObject();
+			if (!profile) {
+				JsonObject menu = new JsonObject();
+				menu.addProperty("code", MENU.code);
+				menu.addProperty("shift", MENU.shift);
+				root.add("menu", menu);
+			}
+			for (Feature f : ALL) {
+				JsonObject o = new JsonObject();
+				o.addProperty("enabled", f.enabled);
+				if (!profile) {
+					o.addProperty("code", f.bind.code);
+					o.addProperty("shift", f.bind.shift);
+				}
+				JsonObject s = new JsonObject();
+				for (Setting st : f.settings) s.addProperty(st.name, st.value);
+				o.add("settings", s);
+				root.add(f.name, o);
+			}
+			Files.writeString(file, new GsonBuilder().setPrettyPrinting().create().toJson(root));
+		} catch (Exception e) {
+			FantikolistikClient.LOGGER.warn("Не удалось сохранить конфиг", e);
+		}
+	}
+
+	/** profile = true: применяется на лету (включает/выключает функции), бинды не трогаются. */
+	private static void loadFrom(Path file, boolean profile) {
+		if (!Files.exists(file)) return;
+		try {
+			JsonObject root = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+			if (!profile) {
+				JsonObject menu = root.getAsJsonObject("menu");
+				if (menu != null) {
+					MENU.code = menu.get("code").getAsInt();
+					MENU.shift = menu.get("shift").getAsBoolean();
+				}
+			}
+			for (Feature f : ALL) {
+				JsonElement el = root.get(f.name);
+				if (el == null || !el.isJsonObject()) continue;
+				JsonObject o = el.getAsJsonObject();
+				JsonObject s = o.getAsJsonObject("settings");
+				if (s != null) {
+					for (Setting st : f.settings) {
+						if (s.has(st.name)) st.value = s.get(st.name).getAsDouble();
+					}
+				}
+				if (o.has("enabled")) {
+					boolean en = o.get("enabled").getAsBoolean();
+					if (profile) f.setEnabled(en); else f.enabled = en;
+				}
+				if (!profile) {
+					if (o.has("code")) f.bind.code = o.get("code").getAsInt();
+					if (o.has("shift")) f.bind.shift = o.get("shift").getAsBoolean();
+				}
+			}
+		} catch (Exception e) {
+			FantikolistikClient.LOGGER.warn("Не удалось прочитать конфиг, используются значения по умолчанию", e);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.util.math.Vec3d;
+
+public class Glide extends Feature {
+	private final Setting fallSpeed = num("Fall speed", 0.1, 0.03, 0.5, 0.01);
+
+	public Glide() {
+		super("Glide", "Замедляет падение (плавное планирование вниз). С надетыми элитрами не работает.", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onTick() {
+		if (mc.player.isOnGround() || mc.player.isTouchingWater()) return;
+		if (InvUtil.idPath(mc.player.getEquippedStack(EquipmentSlot.CHEST)).contains("elytra")) return;
+		Vec3d v = mc.player.getVelocity();
+		if (v.y < -fallSpeed.get()) {
+			mc.player.setVelocity(v.x, -fallSpeed.get(), v.z);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.gui.DrawContext;
+
+public class KeybindsHud extends Feature {
+	private final Setting x = num("X", 4, 0, 800, 4);
+	private final Setting y = num("Y", 300, 0, 600, 4);
+	private final Setting onlyOn = bool("Only enabled", false);
+
+	public KeybindsHud() {
+		super("Keybinds HUD", "Список функций с назначенными клавишами (включённые подсвечены).", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int line = 0;
+		for (Feature f : FeatureManager.ALL) {
+			if (f == this || f.bind.code < 0) continue;
+			if (onlyOn.on() && !f.enabled && !f.action) continue;
+			int col = f.action ? 0xFFB44CFF : (f.enabled ? 0xFF55FF77 : 0xFF9A9AB0);
+			ctx.drawTextWithShadow(mc.textRenderer, f.name + " [" + f.bind.display() + "]", x.asInt(), y.asInt() + line * 10, col);
+			line++;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.util.math.Vec3d;
+
+public class Speed extends Feature {
+	private final Setting mult = num("Multiplier", 1.1, 1.0, 1.5, 0.05);
+	private final Setting inAir = bool("In air", false);
+
+	public Speed() {
+		super("Speed", "Ускоряет движение. На серверах с античитом может откидывать назад.", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		boolean moving = mc.options.forwardKey.isPressed() || mc.options.backKey.isPressed()
+				|| mc.options.leftKey.isPressed() || mc.options.rightKey.isPressed();
+		if (!moving || p.isSneaking()) return;
+		if (!p.isOnGround() && !inAir.on()) return;
+		Vec3d v = p.getVelocity();
+		p.setVelocity(v.x * mult.get(), v.y, v.z * mult.get());
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.entity.effect.StatusEffectInstance;
+import net.minecraft.entity.effect.StatusEffects;
+
+public class Fullbright extends Feature {
+	private final Setting duration = num("Duration", 1200, 400, 6000, 200);
+	private final Setting removeOnOff = bool("Remove on off", true);
+
+	public Fullbright() {
+		super("Fullbright", "Полная яркость (клиентский ночной взор), видно в темноте.", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onTick() {
+		StatusEffectInstance cur = mc.player.getStatusEffect(StatusEffects.NIGHT_VISION);
+		if (cur == null || cur.getDuration() < 300) {
+			mc.player.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, duration.asInt(), 0, false, false, false));
+		}
+	}
+
+	@Override
+	public void onDisable() {
+		if (mc.player != null && removeOnOff.on()) mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Fx;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.player.PlayerEntity;
+
+public class HitParticles extends Feature {
+	private final Setting style = mode("Style", 0, Fx.NAMES);
+	private final Setting amount = num("Amount", 10, 2, 30, 2);
+	private final Setting playersOnly = bool("Players only", false);
+	private final Set<Integer> hit = new HashSet<>();
+
+	public HitParticles() {
+		super("Hit Particles", "Эффект частиц, когда по кому-то попадают ударом.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onTick() {
+		if (hit.size() > 256) hit.clear();
+		ThreadLocalRandom rnd = ThreadLocalRandom.current();
+		for (Entity e : mc.world.getEntities()) {
+			if (!(e instanceof LivingEntity le) || le == mc.player) continue;
+			if (playersOnly.on() && !(le instanceof PlayerEntity)) continue;
+			if (le.hurtTime >= 9) {
+				if (hit.add(le.getId())) {
+					for (int i = 0; i < amount.asInt(); i++) {
+						Fx.spawn(style.asInt(),
+								le.getX() + (rnd.nextDouble() - 0.5) * le.getWidth(),
+								le.getY() + rnd.nextDouble() * le.getHeight(),
+								le.getZ() + (rnd.nextDouble() - 0.5) * le.getWidth(),
+								(rnd.nextDouble() - 0.5) * 0.2, rnd.nextDouble() * 0.2, (rnd.nextDouble() - 0.5) * 0.2);
+					}
+				}
+			} else if (le.hurtTime == 0) {
+				hit.remove(le.getId());
+			}
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.EquippableComponent;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.item.ItemStack;
+import net.minecraft.screen.slot.SlotActionType;
+
+public class AutoArmor extends Feature {
+	private static final EquipmentSlot[] SLOTS = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+	private static final int[] ARMOR_SCREEN_SLOT = {5, 6, 7, 8};
+	private final Setting delay = num("Delay", 5, 1, 20, 1);
+	private final Setting upgrade = bool("Upgrade", true);
+	private int timer;
+
+	public AutoArmor() {
+		super("Auto Armor", "Сам надевает лучшую броню из инвентаря (незерит > алмаз > железо > ...).", Category.UTILITY, false);
+	}
+
+	public static int rank(ItemStack s) {
+		if (s.isEmpty()) return 0;
+		String id = InvUtil.idPath(s);
+		if (id.contains("netherite")) return 6;
+		if (id.contains("diamond")) return 5;
+		if (id.contains("iron")) return 4;
+		if (id.contains("chainmail")) return 3;
+		if (id.contains("golden") || id.contains("turtle")) return 2;
+		return 1;
+	}
+
+	@Override
+	public void onTick() {
+		if (timer-- > 0) return;
+		timer = delay.asInt();
+		ClientPlayerEntity p = mc.player;
+		if (mc.currentScreen != null) return;
+		if (!p.playerScreenHandler.getCursorStack().isEmpty()) return;
+
+		for (int i = 0; i < 4; i++) {
+			ItemStack worn = p.getEquippedStack(SLOTS[i]);
+			if (!worn.isEmpty() && !upgrade.on()) continue;
+			int wornRank = InvUtil.idPath(worn).contains("elytra") ? 99 : rank(worn);
+
+			int bestInv = -1;
+			int bestRank = wornRank;
+			for (int inv = 0; inv < 36; inv++) {
+				ItemStack st = p.getInventory().getStack(inv);
+				if (st.isEmpty()) continue;
+				EquippableComponent eq = st.get(DataComponentTypes.EQUIPPABLE);
+				if (eq == null || eq.slot() != SLOTS[i]) continue;
+				if (InvUtil.idPath(st).contains("elytra")) continue;
+				int r = rank(st);
+				if (r > bestRank) {
+					bestRank = r;
+					bestInv = inv;
+				}
+			}
+			if (bestInv == -1) continue;
+
+			int from = bestInv < 9 ? 36 + bestInv : bestInv;
+			int armorSlot = ARMOR_SCREEN_SLOT[i];
+			if (worn.isEmpty()) {
+				mc.interactionManager.clickSlot(0, from, 0, SlotActionType.QUICK_MOVE, p);
+			} else {
+				mc.interactionManager.clickSlot(0, from, 0, SlotActionType.PICKUP, p);
+				mc.interactionManager.clickSlot(0, armorSlot, 0, SlotActionType.PICKUP, p);
+				mc.interactionManager.clickSlot(0, from, 0, SlotActionType.PICKUP, p);
+			}
+			return; // одно действие за цикл
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.util.math.Vec3d;
+
+public class HighJump extends Feature {
+	private final Setting height = num("Power", 0.6, 0.42, 1.0, 0.02);
+
+	public HighJump() {
+		super("High Jump", "Прыжок выше обычного (сила настраивается). Обычный прыжок = 0.42.", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onTick() {
+		if (mc.player.isOnGround() && mc.options.jumpKey.isPressed()) {
+			Vec3d v = mc.player.getVelocity();
+			if (v.y < height.get()) mc.player.setVelocity(v.x, height.get(), v.z);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.gui.theme.ThemeColors;
+import com.fantikolistik.util.Hud;
+import com.fantikolistik.util.Ui;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.option.KeyBinding;
+
+public class Keystrokes extends Feature {
+	private final Setting x = num("X", -76, -800, 800, 4);
+	private final Setting y = num("Y", -92, -600, 600, 4);
+	private final Setting mouse = bool("Mouse + CPS", true);
+	private final Setting space = bool("Space", true);
+	private final Setting extra = bool("Sprint / Sneak", true);
+
+	private final Deque<Long> lmb = new ArrayDeque<>();
+	private final Deque<Long> rmb = new ArrayDeque<>();
+	private boolean prevL, prevR;
+
+	public Keystrokes() {
+		super("Keystrokes", "Клавиши WASD, мышь с CPS, пробел, бег и присед на экране.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onTick() {
+		long now = System.currentTimeMillis();
+		boolean l = mc.options.attackKey.isPressed(), r = mc.options.useKey.isPressed();
+		if (l && !prevL) lmb.add(now);
+		if (r && !prevR) rmb.add(now);
+		prevL = l;
+		prevR = r;
+		while (!lmb.isEmpty() && now - lmb.peekFirst() > 1000) lmb.pollFirst();
+		while (!rmb.isEmpty() && now - rmb.peekFirst() > 1000) rmb.pollFirst();
+	}
+
+	private static String label(KeyBinding kb) {
+		String s = kb.getBoundKeyLocalizedText().getString().toUpperCase();
+		return s.replace("LEFT ", "L").replace("RIGHT ", "R").replace(" ", "");
+	}
+
+	private void box(DrawContext ctx, String text, boolean down, int bx, int by, int w, int h, String sub) {
+		int accent = ThemeColors.accent();
+		Ui.rrect(ctx, bx, by, w, h, down ? Ui.alpha(accent, 0xC0) : 0x9014141C);
+		int tw = mc.textRenderer.getWidth(text);
+		int ty = sub == null ? by + (h - 8) / 2 : by + 3;
+		ctx.drawTextWithShadow(mc.textRenderer, text, bx + (w - tw) / 2, ty, 0xFFFFFFFF);
+		if (sub != null) {
+			int sw = mc.textRenderer.getWidth(sub);
+			ctx.drawTextWithShadow(mc.textRenderer, sub, bx + (w - sw) / 2, by + 12, 0xFFB0B0C0);
+		}
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		int bx = Hud.x(x, W), by = Hud.y(y, H);
+
+		box(ctx, label(mc.options.forwardKey), mc.options.forwardKey.isPressed(), bx + 24, by, 22, 20, null);
+		box(ctx, label(mc.options.leftKey), mc.options.leftKey.isPressed(), bx, by + 22, 22, 20, null);
+		box(ctx, label(mc.options.backKey), mc.options.backKey.isPressed(), bx + 24, by + 22, 22, 20, null);
+		box(ctx, label(mc.options.rightKey), mc.options.rightKey.isPressed(), bx + 48, by + 22, 22, 20, null);
+		int next = by + 44;
+		if (mouse.on()) {
+			box(ctx, "LMB", mc.options.attackKey.isPressed(), bx, next, 34, 22, lmb.size() + " CPS");
+			box(ctx, "RMB", mc.options.useKey.isPressed(), bx + 36, next, 34, 22, rmb.size() + " CPS");
+			next += 24;
+		}
+		if (space.on()) {
+			box(ctx, "Space", mc.options.jumpKey.isPressed(), bx, next, 70, 14, null);
+			next += 16;
+		}
+		if (extra.on()) {
+			box(ctx, label(mc.options.sprintKey), mc.options.sprintKey.isPressed(), bx, next, 22, 14, null);
+			box(ctx, label(mc.options.sneakKey), mc.options.sneakKey.isPressed(), bx + 24, next, 46, 14, null);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.util.Locale;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.world.World;
+
+public class CoordsHud extends Feature {
+	private final Setting x = num("X", 4, 0, 800, 4);
+	private final Setting y = num("Y", 4, 0, 600, 4);
+	private final Setting nether = bool("Nether coords", true);
+
+	public CoordsHud() {
+		super("Coords HUD", "Показывает координаты и направление на экране (и координаты соседнего мира).", Category.RENDER, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		ClientPlayerEntity p = mc.player;
+		String s = String.format(Locale.ROOT, "XYZ: %.1f / %.1f / %.1f  %s", p.getX(), p.getY(), p.getZ(), p.getHorizontalFacing().name());
+		ctx.drawTextWithShadow(mc.textRenderer, s, x.asInt(), y.asInt(), 0xFFFFFFFF);
+		if (nether.on()) {
+			boolean inNether = mc.world.getRegistryKey() == World.NETHER;
+			double f = inNether ? 8.0 : 0.125;
+			String o = String.format(Locale.ROOT, "%s: %.1f / %.1f", inNether ? "Overworld" : "Nether", p.getX() * f, p.getZ() * f);
+			ctx.drawTextWithShadow(mc.textRenderer, o, x.asInt(), y.asInt() + 10, 0xFFB44CFF);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.gui.screen.DeathScreen;
+
+public class AutoRespawn extends Feature {
+	private final Setting delay = num("Delay", 10, 0, 100, 5);
+	private int timer;
+
+	public AutoRespawn() {
+		super("Auto Respawn", "После смерти сам нажимает «Возродиться».", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onTick() {
+		if (mc.currentScreen instanceof DeathScreen) {
+			if (timer++ >= delay.asInt()) {
+				mc.player.requestRespawn();
+				timer = 0;
+			}
+		} else {
+			timer = 0;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.util.math.Vec3d;
+
+/** Линии от низа экрана к игрокам. Проекция считается вручную, поэтому положение приблизительное. */
+public class TracerLines extends Feature {
+	private final Setting range = num("Range", 64, 8, 128, 8);
+	private final Setting mobs = bool("Mobs", false);
+	private final Setting fromCenter = bool("From center", false);
+
+	public TracerLines() {
+		super("Tracer Lines", "Рисует линии от низа экрана (или центра) к игрокам поблизости.", Category.VISUALS, false);
+	}
+
+	private static void line(DrawContext ctx, int x0, int y0, int x1, int y1, int color) {
+		int dx = x1 - x0, dy = y1 - y0;
+		int steps = Math.min(2000, Math.max(Math.abs(dx), Math.abs(dy)));
+		if (steps == 0) return;
+		for (int i = 0; i <= steps; i++) {
+			int x = x0 + dx * i / steps;
+			int y = y0 + dy * i / steps;
+			ctx.fill(x, y, x + 1, y + 1, color);
+		}
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		double yaw = Math.toRadians(mc.player.getYaw());
+		double pitch = Math.toRadians(mc.player.getPitch());
+		Vec3d f = new Vec3d(-Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
+		Vec3d r = new Vec3d(-Math.cos(yaw), 0, -Math.sin(yaw));
+		Vec3d u = r.crossProduct(f);
+		double focal = (H / 2.0) / Math.tan(Math.toRadians(mc.options.getFov().getValue()) / 2.0);
+		Vec3d eye = mc.player.getEyePos();
+		int ox = W / 2, oy = fromCenter.on() ? H / 2 : H;
+
+		for (Entity e : mc.world.getEntities()) {
+			if (e == mc.player || !(e instanceof LivingEntity) || e instanceof ArmorStandEntity) continue;
+			if (!(e instanceof PlayerEntity) && !mobs.on()) continue;
+			if (mc.player.distanceTo(e) > range.get()) continue;
+			Vec3d d = new Vec3d(e.getX(), e.getY() + e.getHeight() / 2.0, e.getZ()).subtract(eye);
+			double fz = d.dotProduct(f);
+			if (fz < 0.1) continue;
+			double sx = W / 2.0 + d.dotProduct(r) / fz * focal;
+			double sy = H / 2.0 - d.dotProduct(u) / fz * focal;
+			if (Math.abs(sx) > 20000 || Math.abs(sy) > 20000) continue;
+			int col = e instanceof PlayerEntity ? 0xFFB44CFF : 0xFF55FF77;
+			line(ctx, ox, oy, (int) sx, (int) sy, col);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Hud;
+import com.fantikolistik.util.Ui;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+
+public class ItemCounter extends Feature {
+	private final Setting x = num("X", -38, -800, 800, 4);
+	private final Setting y = num("Y", 70, -600, 600, 4);
+	private final Setting totems = bool("Totems", true);
+	private final Setting gapples = bool("Gapples", true);
+	private final Setting pearls = bool("Pearls", true);
+	private final Setting crystals = bool("Crystals", true);
+	private final Setting wind = bool("Wind charges", false);
+	private final Setting fireworks = bool("Fireworks", false);
+
+	public ItemCounter() {
+		super("Item Counter", "Иконки предметов с количеством справа на экране (тотемы, яблоки, жемчуг и др.).", Category.VISUALS, false);
+	}
+
+	private int count(Item... items) {
+		int total = 0;
+		for (int i = 0; i < 36; i++) total += of(mc.player.getInventory().getStack(i), items);
+		total += of(mc.player.getOffHandStack(), items);
+		return total;
+	}
+
+	private static int of(ItemStack st, Item... items) {
+		for (Item it : items) if (st.isOf(it)) return st.getCount();
+		return 0;
+	}
+
+	private int row(DrawContext ctx, int bx, int by, Item icon, int n) {
+		Ui.rrect(ctx, bx, by, 34, 18, 0x9014141C);
+		ctx.drawItem(new ItemStack(icon), bx + 1, by + 1);
+		ctx.drawTextWithShadow(mc.textRenderer, String.valueOf(n), bx + 19, by + 5, n == 0 ? 0xFF8A8A9A : 0xFFFFFFFF);
+		return by + 20;
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		int bx = Hud.x(x, W), by = Hud.y(y, H);
+		if (totems.on()) by = row(ctx, bx, by, Items.TOTEM_OF_UNDYING, count(Items.TOTEM_OF_UNDYING));
+		if (gapples.on()) by = row(ctx, bx, by, Items.GOLDEN_APPLE, count(Items.GOLDEN_APPLE, Items.ENCHANTED_GOLDEN_APPLE));
+		if (pearls.on()) by = row(ctx, bx, by, Items.ENDER_PEARL, count(Items.ENDER_PEARL));
+		if (crystals.on()) by = row(ctx, bx, by, Items.END_CRYSTAL, count(Items.END_CRYSTAL));
+		if (wind.on()) by = row(ctx, bx, by, Items.WIND_CHARGE, count(Items.WIND_CHARGE));
+		if (fireworks.on()) by = row(ctx, bx, by, Items.FIREWORK_ROCKET, count(Items.FIREWORK_ROCKET));
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.item.ItemStack;
+
+public class ArmorHud extends Feature {
+	private static final EquipmentSlot[] SLOTS = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+	private static final String[] NAMES = {"Head", "Chest", "Legs", "Feet"};
+	private final Setting x = num("X", 4, 0, 800, 4);
+	private final Setting y = num("Y", 64, 0, 600, 4);
+	private final Setting percent = bool("Percent", true);
+
+	public ArmorHud() {
+		super("Armor HUD", "Показывает прочность надетой брони на экране.", Category.RENDER, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		for (int i = 0; i < 4; i++) {
+			ItemStack st = mc.player.getEquippedStack(SLOTS[i]);
+			String text;
+			int color = 0xFFFFFFFF;
+			if (st.isEmpty()) {
+				text = NAMES[i] + ": -";
+				color = 0xFF9A9AB0;
+			} else if (!st.isDamageable()) {
+				text = NAMES[i] + ": OK";
+			} else {
+				int max = st.getMaxDamage();
+				int left = max - st.getDamage();
+				int pct = left * 100 / Math.max(1, max);
+				text = NAMES[i] + ": " + (percent.on() ? pct + "%" : left + "/" + max);
+				color = pct < 25 ? 0xFFFF5566 : (pct < 60 ? 0xFFFFD866 : 0xFF55FF77);
+			}
+			ctx.drawTextWithShadow(mc.textRenderer, text, x.asInt(), y.asInt() + i * 10, color);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.EquippableComponent;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.item.ItemStack;
+import net.minecraft.screen.slot.SlotActionType;
+
+public class ElytraSwap extends Feature {
+	public ElytraSwap() {
+		super("Elytra Swap", "По бинду меняет нагрудник на элитры (и обратно на лучшую броню).", Category.UTILITY, true);
+	}
+
+	@Override
+	protected void trigger() {
+		ClientPlayerEntity p = mc.player;
+		if (!p.playerScreenHandler.getCursorStack().isEmpty()) return;
+		boolean elytraWorn = InvUtil.idPath(p.getEquippedStack(EquipmentSlot.CHEST)).contains("elytra");
+
+		int best = -1;
+		int bestRank = 0;
+		for (int i = 0; i < 36; i++) {
+			ItemStack st = p.getInventory().getStack(i);
+			if (st.isEmpty()) continue;
+			boolean isElytra = InvUtil.idPath(st).contains("elytra");
+			if (!elytraWorn) {
+				if (isElytra) { best = i; break; }
+			} else {
+				EquippableComponent eq = st.get(DataComponentTypes.EQUIPPABLE);
+				if (isElytra || eq == null || eq.slot() != EquipmentSlot.CHEST) continue;
+				int r = AutoArmor.rank(st);
+				if (r > bestRank) { bestRank = r; best = i; }
+			}
+		}
+		if (best == -1) {
+			info("§dFantikolistik §cНечего менять в инвентаре");
+			return;
+		}
+		int from = best < 9 ? 36 + best : best;
+		mc.interactionManager.clickSlot(0, from, 0, SlotActionType.PICKUP, p);
+		mc.interactionManager.clickSlot(0, 6, 0, SlotActionType.PICKUP, p);
+		if (!p.playerScreenHandler.getCursorStack().isEmpty()) {
+			mc.interactionManager.clickSlot(0, from, 0, SlotActionType.PICKUP, p);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.gui.theme.ThemeColors;
+import com.fantikolistik.util.Hud;
+import com.fantikolistik.util.Ui;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.item.ItemStack;
+
+public class InventoryHud extends Feature {
+	private final Setting x = num("X", -176, -800, 800, 4);
+	private final Setting y = num("Y", -84, -600, 600, 4);
+	private final Setting hotbar = bool("Hotbar row", false);
+
+	public InventoryHud() {
+		super("Inventory HUD", "Панель с предметами инвентаря на экране.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		int bx = Hud.x(x, W), by = Hud.y(y, H);
+		int rows = hotbar.on() ? 4 : 3;
+		int w = 9 * 18 + 8, h = 16 + rows * 18 + 4;
+		Ui.rrect(ctx, bx, by, w, h, 0x9014141C);
+		ctx.drawTextWithShadow(mc.textRenderer, "Inventory", bx + 6, by + 4, ThemeColors.accent());
+		for (int r = 0; r < rows; r++) {
+			for (int c = 0; c < 9; c++) {
+				int idx = r < 3 ? 9 + r * 9 + c : c;
+				ItemStack st = mc.player.getInventory().getStack(idx);
+				int sx = bx + 4 + c * 18, sy = by + 15 + r * 18;
+				ctx.fill(sx, sy, sx + 17, sy + 17, 0x30FFFFFF);
+				if (!st.isEmpty()) {
+					ctx.drawItem(st, sx + 1, sy + 1);
+					ctx.drawStackOverlay(mc.textRenderer, st, sx + 1, sy + 1);
+				}
+			}
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Fx;
+import java.util.concurrent.ThreadLocalRandom;
+
+public class AmbientParticles extends Feature {
+	private final Setting style = mode("Style", 7, Fx.NAMES);
+	private final Setting amount = num("Amount", 3, 1, 12, 1);
+	private final Setting radius = num("Radius", 16, 6, 30, 2);
+	private final Setting height = num("Height", 12, 4, 30, 2);
+
+	public AmbientParticles() {
+		super("Ambient Particles", "Частицы в воздухе вокруг тебя и в небе: снег, звёзды, искры и др.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onTick() {
+		ThreadLocalRandom r = ThreadLocalRandom.current();
+		for (int i = 0; i < amount.asInt(); i++) {
+			double ang = r.nextDouble() * Math.PI * 2;
+			double d = r.nextDouble() * radius.get();
+			double x = mc.player.getX() + Math.cos(ang) * d;
+			double z = mc.player.getZ() + Math.sin(ang) * d;
+			double y = mc.player.getY() + 1 + r.nextDouble() * height.get();
+			Fx.spawn(style.asInt(), x, y, z, (r.nextDouble() - 0.5) * 0.02, -0.01, (r.nextDouble() - 0.5) * 0.02);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+
+public class AutoWalk extends Feature {
+	private final Setting sprint = bool("Sprint", false);
+
+	public AutoWalk() {
+		super("Auto Walk", "Сам идёт вперёд (можно с бегом), пока включено.", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onDisable() {
+		mc.options.forwardKey.setPressed(false);
+		mc.options.sprintKey.setPressed(false);
+	}
+
+	@Override
+	public void onTick() {
+		mc.options.forwardKey.setPressed(true);
+		if (sprint.on()) mc.options.sprintKey.setPressed(true);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.util.InvUtil;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.screen.slot.SlotActionType;
+
+public class InventorySort extends Feature {
+	private final Deque<int[]> queue = new ArrayDeque<>();
+
+	public InventorySort() {
+		super("Inventory Sort", "По бинду сортирует основной инвентарь (по названию предмета, большие стаки первыми).", Category.UTILITY, true);
+	}
+
+	@Override
+	protected void trigger() {
+		if (!queue.isEmpty()) return;
+		ClientPlayerEntity p = mc.player;
+		final int start = 9, count = 27;
+		List<Integer> order = new ArrayList<>();
+		for (int i = 0; i < count; i++) order.add(i);
+		order.sort((a, b) -> {
+			ItemStack x = p.getInventory().getStack(start + a), y = p.getInventory().getStack(start + b);
+			String kx = x.isEmpty() ? "~" : InvUtil.idPath(x), ky = y.isEmpty() ? "~" : InvUtil.idPath(y);
+			int c = kx.compareTo(ky);
+			return c != 0 ? c : Integer.compare(y.getCount(), x.getCount());
+		});
+
+		int[] cur = new int[count];
+		for (int i = 0; i < count; i++) cur[i] = i;
+		for (int i = 0; i < count; i++) {
+			int want = order.get(i);
+			int j = i;
+			while (cur[j] != want) j++;
+			if (j != i) {
+				queue.add(new int[]{start + i, start + j});
+				int t = cur[i]; cur[i] = cur[j]; cur[j] = t;
+			}
+		}
+		if (queue.isEmpty()) info("§dFantikolistik §fИнвентарь уже отсортирован");
+	}
+
+	@Override
+	public void onTick() {
+		if (queue.isEmpty()) return;
+		ClientPlayerEntity p = mc.player;
+		if (mc.currentScreen != null && !(mc.currentScreen instanceof net.minecraft.client.gui.screen.ingame.InventoryScreen)) return;
+		if (!p.playerScreenHandler.getCursorStack().isEmpty()) return;
+		int[] sw = queue.poll();
+		mc.interactionManager.clickSlot(0, sw[0], 0, SlotActionType.PICKUP, p);
+		mc.interactionManager.clickSlot(0, sw[1], 0, SlotActionType.PICKUP, p);
+		if (!p.playerScreenHandler.getCursorStack().isEmpty()) {
+			mc.interactionManager.clickSlot(0, sw[0], 0, SlotActionType.PICKUP, p);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Aim;
+import com.fantikolistik.util.Friends;
+import java.util.HashMap;
+import java.util.Map;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.util.math.Vec3d;
+
+/** Помощь в прицеливании из лука: плавно наводит с упреждением на движущуюся цель и поправкой на падение стрелы. */
+public class BowAim extends Feature {
+	private final Setting range = num("Range", 60, 10, 100, 5);
+	private final Setting fov = num("FOV", 60, 10, 180, 10);
+	private final Setting smooth = num("Smooth", 0.4, 0.05, 1.0, 0.05);
+	private final Setting maxStep = num("Max step", 20, 1, 60, 1);
+	private final Setting lead = bool("Lead", true);
+	private final Setting players = bool("Players", true);
+	private final Setting mobs = bool("Mobs", false);
+
+	private final Map<Integer, Vec3d> last = new HashMap<>();
+	private final Map<Integer, Vec3d> vel = new HashMap<>();
+
+	public BowAim() {
+		super("Bow Aim", "Прицеливание из лука с упреждением по движущейся цели и поправкой на падение стрелы.", Category.COMBAT, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+
+		// скорость каждой сущности по смещению за тик
+		for (Entity e : mc.world.getEntities()) {
+			Vec3d pos = new Vec3d(e.getX(), e.getY(), e.getZ());
+			Vec3d prev = last.get(e.getId());
+			vel.put(e.getId(), prev == null ? Vec3d.ZERO : pos.subtract(prev));
+			last.put(e.getId(), pos);
+		}
+		if (last.size() > 512) { last.clear(); vel.clear(); }
+
+		if (mc.currentScreen != null || !p.isUsingItem() || !p.getActiveItem().isOf(Items.BOW)) return;
+
+		float pull = p.getItemUseTime() / 20.0f;
+		pull = (pull * pull + pull * 2.0f) / 3.0f;
+		if (pull > 1.0f) pull = 1.0f;
+		if (pull < 0.1f) return;
+		double speed = pull * 3.0;
+
+		Vec3d eye = p.getEyePos();
+		LivingEntity best = null;
+		float[] bestRot = null;
+		double bestAngle = Double.MAX_VALUE;
+
+		for (Entity e : mc.world.getEntities()) {
+			if (!(e instanceof LivingEntity le) || le == p || !le.isAlive() || le instanceof ArmorStandEntity) continue;
+			if (le instanceof PlayerEntity pl) {
+				if (!players.on() || pl.isSpectator() || Friends.skip(pl)) continue;
+			} else if (!mobs.on()) {
+				continue;
+			}
+			if (p.distanceTo(le) > range.get() || !p.canSee(le)) continue;
+
+			Vec3d aim = predict(le, eye, speed);
+			float[] rot = Aim.rotationTo(eye, aim);
+			double angle = Aim.angleTo(p, rot);
+			if (angle > fov.get() / 2.0) continue;
+			if (angle < bestAngle) {
+				bestAngle = angle;
+				best = le;
+				bestRot = rot;
+			}
+		}
+		if (best != null) Aim.turn(p, bestRot, smooth.get(), maxStep.get());
+	}
+
+	/** Точка прицеливания: положение цели через время полёта стрелы + компенсация падения. */
+	private Vec3d predict(LivingEntity le, Vec3d eye, double speed) {
+		Vec3d pos = new Vec3d(le.getX(), le.getY() + le.getHeight() * 0.6, le.getZ());
+		Vec3d v = vel.getOrDefault(le.getId(), Vec3d.ZERO);
+		Vec3d target = pos;
+		for (int i = 0; i < 3; i++) {
+			double t = eye.distanceTo(target) / speed;
+			target = lead.on() ? pos.add(v.multiply(t)) : pos;
+			double drop = 0.5 * 0.05 * t * t;
+			target = target.add(0, drop, 0);
+		}
+		return target;
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.network.ClientPlayerEntity;
+
+public class AutoJump extends Feature {
+	private final Setting sprintOnly = bool("Sprint only", false);
+	private boolean pressed;
+
+	public AutoJump() {
+		super("Auto Jump", "Автоматически прыгает, пока ты двигаешься по земле.", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onDisable() {
+		if (pressed) mc.options.jumpKey.setPressed(false);
+		pressed = false;
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		boolean moving = mc.options.forwardKey.isPressed() || mc.options.backKey.isPressed()
+				|| mc.options.leftKey.isPressed() || mc.options.rightKey.isPressed();
+		boolean want = p.isOnGround() && moving && (!sprintOnly.on() || p.isSprinting());
+		if (want) {
+			mc.options.jumpKey.setPressed(true);
+			pressed = true;
+		} else if (pressed) {
+			mc.options.jumpKey.setPressed(false);
+			pressed = false;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.util.HashSet;
+import java.util.Set;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.ItemEntity;
+
+public class ItemEsp extends Feature {
+	private final Setting range = num("Range", 64, 8, 128, 8);
+	private final Set<Integer> lit = new HashSet<>();
+
+	public ItemEsp() {
+		super("Item ESP", "Подсвечивает выброшенные предметы контуром сквозь стены.", Category.RENDER, false);
+	}
+
+	@Override
+	public void onTick() {
+		for (Entity e : mc.world.getEntities()) {
+			if (!(e instanceof ItemEntity)) continue;
+			if (mc.player.distanceTo(e) <= range.get()) {
+				e.setGlowing(true);
+				lit.add(e.getId());
+			} else if (lit.remove(e.getId())) {
+				e.setGlowing(false);
+			}
+		}
+	}
+
+	@Override
+	public void onDisable() {
+		if (mc.world != null) {
+			for (Entity e : mc.world.getEntities()) {
+				if (lit.contains(e.getId())) e.setGlowing(false);
+			}
+		}
+		lit.clear();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Vec3d;
+
+public class Parkour extends Feature {
+	private final Setting lookahead = num("Lookahead", 3.0, 1.0, 6.0, 0.5);
+	private boolean pressed;
+
+	public Parkour() {
+		super("Parkour", "Сам прыгает, когда ты подходишь к краю блока.", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onDisable() {
+		if (pressed) mc.options.jumpKey.setPressed(false);
+		pressed = false;
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (pressed) {
+			mc.options.jumpKey.setPressed(false);
+			pressed = false;
+			return;
+		}
+		if (!p.isOnGround() || p.isSneaking() || mc.currentScreen != null) return;
+		Vec3d v = p.getVelocity();
+		if (Math.hypot(v.x, v.z) < 0.03) return;
+		Box ahead = p.getBoundingBox().offset(v.x * lookahead.get(), -0.6, v.z * lookahead.get());
+		if (mc.world.isSpaceEmpty(p, ahead)) {
+			mc.options.jumpKey.setPressed(true);
+			pressed = true;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Fx;
+
+/** "Китайская шляпа" над головой из частиц (конус из колец). */
+public class ChinaHat extends Feature {
+	private final Setting style = mode("Style", 4, Fx.NAMES);
+	private final Setting size = num("Size", 0.5, 0.3, 1.0, 0.05);
+	private final Setting interval = num("Interval", 3, 1, 10, 1);
+	private final Setting firstPerson = bool("First person", false);
+	private int timer;
+
+	public ChinaHat() {
+		super("China Hat", "Над головой появляется конус-шляпа из частиц (в 3-м лице).", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onTick() {
+		if (!firstPerson.on() && mc.options.getPerspective().isFirstPerson()) return;
+		if (timer-- > 0) return;
+		timer = interval.asInt() - 1;
+		double top = mc.player.getY() + mc.player.getHeight() + 0.1;
+		int[] counts = {14, 9, 4};
+		for (int ring = 0; ring < counts.length; ring++) {
+			double r = size.get() * (1.0 - ring * 0.35);
+			double y = top + ring * 0.12;
+			for (int i = 0; i < counts[ring]; i++) {
+				double a = 2 * Math.PI * i / counts[ring];
+				Fx.spawn(style.asInt(), mc.player.getX() + Math.cos(a) * r, y, mc.player.getZ() + Math.sin(a) * r, 0, 0, 0);
+			}
+		}
+		Fx.spawn(style.asInt(), mc.player.getX(), top + 0.4, mc.player.getZ(), 0, 0, 0);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.util.Locale;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.effect.StatusEffectInstance;
+
+public class PotionsHud extends Feature {
+	private final Setting x = num("X", 4, 0, 800, 4);
+	private final Setting y = num("Y", 220, 0, 600, 4);
+
+	public PotionsHud() {
+		super("Potions HUD", "Список активных эффектов с уровнем и оставшимся временем.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int line = 0;
+		for (StatusEffectInstance e : mc.player.getStatusEffects()) {
+			String name = e.getEffectType().value().getName().getString();
+			int lvl = e.getAmplifier() + 1;
+			String time;
+			if (e.isInfinite()) {
+				time = "inf";
+			} else {
+				int sec = e.getDuration() / 20;
+				time = String.format(Locale.ROOT, "%d:%02d", sec / 60, sec % 60);
+			}
+			String text = name + (lvl > 1 ? " " + lvl : "") + "  " + time;
+			int col = e.getEffectType().value().isBeneficial() ? 0xFF55FF77 : 0xFFFF5566;
+			ctx.drawTextWithShadow(mc.textRenderer, text, x.asInt(), y.asInt() + line * 10, col);
+			line++;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Fx;
+import java.util.concurrent.ThreadLocalRandom;
+import net.minecraft.util.math.Vec3d;
+
+public class Trail extends Feature {
+	private final Setting style = mode("Style", 3, Fx.NAMES);
+	private final Setting amount = num("Amount", 2, 1, 6, 1);
+	private final Setting firstPerson = bool("First person", false);
+
+	public Trail() {
+		super("Trail", "Шлейф из частиц за тобой при движении.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onTick() {
+		if (!firstPerson.on() && mc.options.getPerspective().isFirstPerson()) return;
+		Vec3d v = mc.player.getVelocity();
+		if (Math.hypot(v.x, v.z) < 0.05) return;
+		ThreadLocalRandom rnd = ThreadLocalRandom.current();
+		for (int i = 0; i < amount.asInt(); i++) {
+			Fx.spawn(style.asInt(),
+					mc.player.getX() + (rnd.nextDouble() - 0.5) * 0.4,
+					mc.player.getY() + 0.1 + rnd.nextDouble() * 0.2,
+					mc.player.getZ() + (rnd.nextDouble() - 0.5) * 0.4,
+					0, 0.01, 0);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+
+/** Включает защиту друзей. Список ведётся командами: /friend add|remove|list. */
+public class FriendsFeature extends Feature {
+	public FriendsFeature() {
+		super("Friends", "Друзья не трогаются Aura, Auto PvP, Auto Mace и Bow Aim. Команды: /friend add|remove|list <ник>.", Category.COMBAT, false);
+		this.enabled = true;
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Targets;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.util.Hand;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+
+/** Авто-прицел для PvP: плавно доводит камеру до ближайшей к прицелу цели. */
+public class AutoPvp extends Feature {
+	private final Setting range = num("Range", 5.0, 1.0, 12.0, 0.5);
+	private final Setting fov = num("FOV", 90, 10, 360, 10);
+	private final Setting smooth = num("Smooth", 0.35, 0.05, 1.0, 0.05);
+	private final Setting maxStep = num("Max step", 15, 1, 60, 1);
+	private final Setting aimAt = mode("Aim at", 1, "Head", "Body");
+	private final Setting players = bool("Players", true);
+	private final Setting mobs = bool("Mobs", false);
+	private final Setting onlyAttack = bool("Only on attack", true);
+	private final Setting walls = bool("Through walls", false);
+	private final Setting autoHit = bool("Auto hit", false);
+	private final Setting hitRange = num("Hit range", 3.0, 2.0, 4.5, 0.1);
+
+	public AutoPvp() {
+		super("Auto PvP", "Авто-прицел: плавно наводит камеру на ближайшую к прицелу цель (опционально сам бьёт).", Category.COMBAT, false);
+	}
+
+	private Vec3d aimPoint(Entity e) {
+		double y = aimAt.asInt() == 0 ? e.getEyeY() : e.getY() + e.getHeight() * 0.6;
+		return new Vec3d(e.getX(), y, e.getZ());
+	}
+
+	private static float[] rotationTo(Vec3d from, Vec3d to) {
+		double dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+		float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+		float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+		return new float[]{yaw, pitch};
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (mc.currentScreen != null || !p.isAlive()) return;
+		if (onlyAttack.on() && !mc.options.attackKey.isPressed()) return;
+
+		Vec3d eye = p.getEyePos();
+		LivingEntity best = null;
+		double bestAngle = Double.MAX_VALUE;
+		float bestDYaw = 0, bestDPitch = 0;
+
+		for (Entity e : mc.world.getEntities()) {
+			if (!(e instanceof LivingEntity le) || le == p || !le.isAlive() || le instanceof ArmorStandEntity || com.fantikolistik.util.Friends.skip(le)) continue;
+			if (le instanceof PlayerEntity pl) {
+				if (!players.on() || pl.isSpectator()) continue;
+			} else if (!mobs.on()) {
+				continue;
+			}
+			if (Targets.reachDist(le) > range.get()) continue;
+			if (!walls.on() && !p.canSee(le)) continue;
+
+			float[] rot = rotationTo(eye, aimPoint(le));
+			float dYaw = MathHelper.wrapDegrees(rot[0] - p.getYaw());
+			float dPitch = rot[1] - p.getPitch();
+			double angle = Math.sqrt(dYaw * dYaw + dPitch * dPitch);
+			if (angle > fov.get() / 2.0) continue;
+			if (angle < bestAngle) {
+				bestAngle = angle;
+				best = le;
+				bestDYaw = dYaw;
+				bestDPitch = dPitch;
+			}
+		}
+		if (best == null) return;
+
+		float step = maxStep.asInt();
+		float sm = (float) smooth.get();
+		float addYaw = MathHelper.clamp(bestDYaw * sm, -step, step);
+		float addPitch = MathHelper.clamp(bestDPitch * sm, -step, step);
+		p.setYaw(p.getYaw() + addYaw);
+		p.setPitch(MathHelper.clamp(p.getPitch() + addPitch, -90.0f, 90.0f));
+
+		if (autoHit.on() && bestAngle < 6.0
+				&& Targets.reachDist(best) <= hitRange.get()
+				&& p.getAttackCooldownProgress(0.5f) >= 0.95f
+				&& Criticals.allow(p)) {
+			mc.interactionManager.attackEntity(p, best);
+			p.swingHand(Hand.MAIN_HAND);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.gui.theme.ThemeColors;
+import com.fantikolistik.util.Hud;
+import com.fantikolistik.util.Ui;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.network.ClientPlayNetworkHandler;
+import net.minecraft.client.network.PlayerListEntry;
+import net.minecraft.client.network.ClientPlayerEntity;
+
+/** Верхняя плашка: название, FPS, пинг, TPS, время, онлайн; ниже координаты и BPS. */
+public class WatermarkHud extends Feature {
+	private final Setting x = num("X", 4, -800, 800, 4);
+	private final Setting y = num("Y", 4, -600, 600, 4);
+	private final Setting fps = bool("FPS", true);
+	private final Setting ping = bool("Ping", true);
+	private final Setting tpsOn = bool("TPS", true);
+	private final Setting time = bool("Time", true);
+	private final Setting users = bool("Users", true);
+	private final Setting coords = bool("Coords", true);
+
+	private double px, pz;
+	private boolean havePos;
+	private double bps;
+	private long lastWorldTime = -1;
+	private long lastNano;
+	private double tps = 20.0;
+
+	public WatermarkHud() {
+		super("Watermark", "Плашка сверху: название, FPS, пинг, TPS (примерно), время, онлайн, координаты и BPS.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (havePos) {
+			double v = Math.hypot(p.getX() - px, p.getZ() - pz) * 20.0;
+			bps = bps * 0.7 + v * 0.3;
+		}
+		px = p.getX();
+		pz = p.getZ();
+		havePos = true;
+
+		// Оценка TPS по скорости хода игрового времени
+		long t = mc.world.getTime();
+		long now = System.nanoTime();
+		if (lastWorldTime == -1 || t < lastWorldTime) {
+			lastWorldTime = t;
+			lastNano = now;
+		} else {
+			double dt = (now - lastNano) / 1e9;
+			if (dt >= 3.0) {
+				tps = Math.max(0, Math.min(20.0, (t - lastWorldTime) / dt));
+				lastWorldTime = t;
+				lastNano = now;
+			}
+		}
+	}
+
+	private int kv(DrawContext ctx, int px, int py, String label, String value) {
+		ctx.drawTextWithShadow(mc.textRenderer, label, px, py, 0xFF9A9AB0);
+		int w1 = mc.textRenderer.getWidth(label);
+		ctx.drawTextWithShadow(mc.textRenderer, value, px + w1, py, 0xFFFFFFFF);
+		return w1 + mc.textRenderer.getWidth(value);
+	}
+
+	private int width(String label, String value) {
+		return mc.textRenderer.getWidth(label) + mc.textRenderer.getWidth(value);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		int bx = Hud.x(x, W), by = Hud.y(y, H);
+		int accent = ThemeColors.accent();
+
+		List<String[]> parts = new ArrayList<>();
+		parts.add(new String[]{"", "Fantikolistik"});
+		if (fps.on()) parts.add(new String[]{"FPS: ", String.valueOf(mc.getCurrentFps())});
+		if (ping.on()) {
+			ClientPlayNetworkHandler nh = mc.getNetworkHandler();
+			PlayerListEntry pe = nh == null ? null : nh.getPlayerListEntry(mc.player.getUuid());
+			parts.add(new String[]{"Ping: ", (pe == null ? 0 : pe.getLatency()) + "ms"});
+		}
+		if (tpsOn.on()) parts.add(new String[]{"TPS: ", String.format(Locale.ROOT, "%.1f", tps)});
+		if (time.on()) parts.add(new String[]{"Time: ", LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"))});
+		if (users.on()) {
+			ClientPlayNetworkHandler nh = mc.getNetworkHandler();
+			parts.add(new String[]{"Users: ", String.valueOf(nh == null ? 1 : nh.getPlayerList().size())});
+		}
+
+		int total = 4 + 12 + 6;
+		for (int i = 0; i < parts.size(); i++) {
+			total += width(parts.get(i)[0], parts.get(i)[1]);
+			if (i < parts.size() - 1) total += 10;
+		}
+		total += 4;
+		Ui.rrect(ctx, bx, by, total, 14, 0x9014141C);
+		Ui.rrect(ctx, bx + 2, by + 1, 12, 12, accent);
+		ctx.drawTextWithShadow(mc.textRenderer, "F", bx + 6, by + 3, 0xFFFFFFFF);
+		int cx = bx + 20;
+		for (int i = 0; i < parts.size(); i++) {
+			String[] pt = parts.get(i);
+			cx += kv(ctx, cx, by + 3, pt[0], pt[1]);
+			if (i < parts.size() - 1) {
+				ctx.drawTextWithShadow(mc.textRenderer, "|", cx + 3, by + 3, 0xFF55556A);
+				cx += 10;
+			}
+		}
+
+		if (coords.on()) {
+			int ry = by + 17;
+			String xs = String.valueOf((int) Math.floor(mc.player.getX()));
+			String ys = String.valueOf((int) Math.floor(mc.player.getY()));
+			String zs = String.valueOf((int) Math.floor(mc.player.getZ()));
+			String bp = "BPS: " + String.format(Locale.ROOT, "%.1f", bps);
+			int w1 = mc.textRenderer.getWidth(xs + ", " + ys + ", " + zs) + 8;
+			int w2 = mc.textRenderer.getWidth(bp) + 8;
+			Ui.rrect(ctx, bx, ry, w1 + 6 + w2, 14, 0x9014141C);
+			int tx = bx + 4;
+			ctx.drawTextWithShadow(mc.textRenderer, xs + ", ", tx, ry + 3, 0xFFFFFFFF);
+			tx += mc.textRenderer.getWidth(xs + ", ");
+			ctx.drawTextWithShadow(mc.textRenderer, ys, tx, ry + 3, accent);
+			tx += mc.textRenderer.getWidth(ys);
+			ctx.drawTextWithShadow(mc.textRenderer, ", " + zs, tx, ry + 3, 0xFFFFFFFF);
+			ctx.drawTextWithShadow(mc.textRenderer, bp, bx + w1 + 6 + 4, ry + 3, 0xFFFFFFFF);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.text.Text;
+
+public class AutoLog extends Feature {
+	private final Setting health = num("Health", 6, 1, 20, 1);
+	private final Setting totemAware = bool("Totem aware", true);
+	private int cd;
+
+	public AutoLog() {
+		super("Auto Log", "Сам выходит с сервера, когда здоровье упало до порога (в одиночной игре не работает).", Category.COMBAT, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (cd > 0) { cd--; return; }
+		if (mc.isInSingleplayer() || p.networkHandler == null) return;
+		double hp = p.getHealth() + p.getAbsorptionAmount();
+		if (hp > health.get()) return;
+		if (totemAware.on() && (p.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING) || p.getMainHandStack().isOf(Items.TOTEM_OF_UNDYING))) return;
+		cd = 200;
+		p.networkHandler.getConnection().disconnect(Text.literal("[Fantikolistik] Auto Log: здоровье " + (int) hp));
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+
+public class AutoSneak extends Feature {
+	private final Setting movingOnly = bool("Moving only", false);
+
+	public AutoSneak() {
+		super("Auto Sneak", "Держит присед за тебя (можно только во время движения).", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onDisable() {
+		mc.options.sneakKey.setPressed(false);
+	}
+
+	@Override
+	public void onTick() {
+		boolean moving = mc.options.forwardKey.isPressed() || mc.options.backKey.isPressed()
+				|| mc.options.leftKey.isPressed() || mc.options.rightKey.isPressed();
+		mc.options.sneakKey.setPressed(!movingOnly.on() || moving);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import net.minecraft.client.gui.DrawContext;
+
+public class SessionTimer extends Feature {
+	private final Setting x = num("X", 4, 0, 800, 4);
+	private final Setting y = num("Y", 80, 0, 600, 4);
+	private final Setting clock = bool("Real time", true);
+	private long start;
+
+	public SessionTimer() {
+		super("Session Timer", "Сколько времени ты играешь (и реальное время).", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onEnable() {
+		start = System.currentTimeMillis();
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		if (start == 0) start = System.currentTimeMillis();
+		long sec = (System.currentTimeMillis() - start) / 1000;
+		String t = String.format(Locale.ROOT, "Session: %02d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60);
+		ctx.drawTextWithShadow(mc.textRenderer, t, x.asInt(), y.asInt(), 0xFFFFFFFF);
+		if (clock.on()) {
+			String now = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"));
+			ctx.drawTextWithShadow(mc.textRenderer, "Time: " + now, x.asInt(), y.asInt() + 10, 0xFF9A9AB0);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.block.BlockState;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+
+public class AutoTool extends Feature {
+	private final Setting swapBack = bool("Swap back", true);
+	private final Setting minGain = num("Min gain", 1.5, 1.0, 5.0, 0.5);
+	private int prev = -1;
+
+	public AutoTool() {
+		super("Auto Tool", "Когда ломаешь блок, сам берёт самый быстрый инструмент из хотбара.", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onDisable() {
+		if (prev != -1 && mc.player != null) InvUtil.select(prev);
+		prev = -1;
+	}
+
+	@Override
+	public void onTick() {
+		if (!mc.options.attackKey.isPressed()) {
+			if (prev != -1 && swapBack.on()) InvUtil.select(prev);
+			prev = -1;
+			return;
+		}
+		HitResult hr = mc.crosshairTarget;
+		if (!(hr instanceof BlockHitResult bhr) || hr.getType() != HitResult.Type.BLOCK) return;
+		BlockState st = mc.world.getBlockState(bhr.getBlockPos());
+
+		int cur = InvUtil.selected();
+		float curSpeed = mc.player.getInventory().getStack(cur).getMiningSpeedMultiplier(st);
+		float best = curSpeed;
+		int bestSlot = -1;
+		for (int i = 0; i < 9; i++) {
+			ItemStack stack = mc.player.getInventory().getStack(i);
+			float sp = stack.getMiningSpeedMultiplier(st);
+			if (sp > best && sp >= curSpeed * minGain.get()) {
+				best = sp;
+				bestSlot = i;
+			}
+		}
+		if (bestSlot != -1) {
+			if (prev == -1) prev = cur;
+			InvUtil.select(bestSlot);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.util.hit.EntityHitResult;
+
+/**
+ * Свой прицел ровно по центру экрана. Ванильный прицел смещён на полпикселя,
+ * потому что рисуется от угла; здесь размеры подгоняются под чётность ширины/высоты окна.
+ */
+public class CrosshairHud extends Feature {
+	private final Setting style = mode("Style", 0, "Cross", "Dot", "Square");
+	private final Setting color = mode("Color", 0, "Purple", "White", "Green", "Red");
+	private final Setting size = num("Size", 4, 1, 12, 1);
+	private final Setting gap = num("Gap", 2, 0, 8, 1);
+	private final Setting thick = num("Thickness", 1, 1, 4, 1);
+	private final Setting react = bool("Red on target", true);
+	private final Setting hideVanilla = bool("Hide vanilla", true);
+
+	public CrosshairHud() {
+		super("Crosshair", "Свой прицел точно по центру экрана (ванильный скрывается), краснеет при наведении на цель.", Category.VISUALS, false);
+	}
+
+	/** Нужно ли скрыть ванильный прицел. */
+	public static boolean hidesVanilla() {
+		CrosshairHud c = FeatureManager.find(CrosshairHud.class);
+		return c != null && c.enabled && c.hideVanilla.on();
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		int ex = W & 1, ey = H & 1;     // 1 = центр попадает в середину пикселя
+		int cx = W / 2, cy = H / 2;
+
+		int tx = thick.asInt(), ty = thick.asInt();
+		if ((tx & 1) != ex) tx++;
+		if ((ty & 1) != ey) ty++;
+		int x0 = cx - (tx - ex) / 2, x1 = x0 + tx;     // центральная колонка
+		int y0 = cy - (ty - ey) / 2, y1 = y0 + ty;     // центральная строка
+
+		int col = switch (color.asInt()) {
+			case 1 -> 0xFFFFFFFF;
+			case 2 -> 0xFF55FF77;
+			case 3 -> 0xFFFF5566;
+			default -> 0xFFB44CFF;
+		};
+		if (react.on() && mc.crosshairTarget instanceof EntityHitResult) col = 0xFFFF5566;
+
+		int s = size.asInt(), g = gap.asInt();
+		switch (style.asInt()) {
+			case 1 -> ctx.fill(x0 - 1, y0 - 1, x1 + 1, y1 + 1, col);
+			case 2 -> {
+				int r = s + g;
+				ctx.fill(x0 - r, y0 - r, x1 + r, y0 - r + ty, col);
+				ctx.fill(x0 - r, y1 + r - ty, x1 + r, y1 + r, col);
+				ctx.fill(x0 - r, y0 - r, x0 - r + tx, y1 + r, col);
+				ctx.fill(x1 + r - tx, y0 - r, x1 + r, y1 + r, col);
+			}
+			default -> {
+				ctx.fill(x0 - g - s, y0, x0 - g, y1, col);          // лево
+				ctx.fill(x1 + g, y0, x1 + g + s, y1, col);          // право
+				ctx.fill(x0, y0 - g - s, x1, y0 - g, col);          // верх
+				ctx.fill(x0, y1 + g, x1, y1 + g + s, col);          // низ
+			}
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.hit.EntityHitResult;
+import net.minecraft.util.hit.HitResult;
+
+public class AutoWeapon extends Feature {
+	private final Setting prefer = mode("Prefer", 0, "Sword", "Axe", "Mace");
+	private final Setting swapBack = bool("Swap back", true);
+	private int prev = -1;
+
+	public AutoWeapon() {
+		super("Auto Weapon", "Когда бьёшь цель под прицелом, сам берёт лучшее оружие из хотбара (меч, топор или булава).", Category.COMBAT, false);
+	}
+
+	@Override
+	public void onDisable() {
+		if (prev != -1 && mc.player != null) InvUtil.select(prev);
+		prev = -1;
+	}
+
+	private int rank(ItemStack s) {
+		if (s.isEmpty()) return 0;
+		String id = InvUtil.idPath(s);
+		int pref = prefer.asInt();
+		int base;
+		if (id.endsWith("_sword")) base = pref == 0 ? 300 : 200;
+		else if (id.endsWith("_axe")) base = pref == 1 ? 300 : 150;
+		else if (id.equals("mace")) base = pref == 2 ? 300 : 100;
+		else return 0;
+		int mat = 0;
+		if (id.contains("netherite")) mat = 5;
+		else if (id.contains("diamond")) mat = 4;
+		else if (id.contains("iron")) mat = 3;
+		else if (id.contains("stone")) mat = 2;
+		else if (id.contains("golden") || id.contains("wooden")) mat = 1;
+		return base + mat * 5;
+	}
+
+	@Override
+	public void onTick() {
+		if (!mc.options.attackKey.isPressed()) {
+			if (prev != -1 && swapBack.on()) InvUtil.select(prev);
+			prev = -1;
+			return;
+		}
+		HitResult hr = mc.crosshairTarget;
+		if (!(hr instanceof EntityHitResult ehr) || !(ehr.getEntity() instanceof LivingEntity)) return;
+
+		int cur = InvUtil.selected();
+		int best = rank(mc.player.getInventory().getStack(cur));
+		int bestSlot = -1;
+		for (int i = 0; i < 9; i++) {
+			int r = rank(mc.player.getInventory().getStack(i));
+			if (r > best) {
+				best = r;
+				bestSlot = i;
+			}
+		}
+		if (bestSlot != -1) {
+			if (prev == -1) prev = cur;
+			InvUtil.select(bestSlot);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Projector;
+import com.fantikolistik.util.Ui;
+import java.util.Random;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.World;
+
+/**
+ * Красивое небо: цветной градиент от верха экрана до линии горизонта, северное сияние и звёзды.
+ * Это оверлей поверх картинки (настоящее небо игры не заменяется), работает в Обычном мире.
+ */
+public class SkyTint extends Feature {
+	private static final int[][] PAL = {
+			{0x3A1C71, 0xFFAF7B},   // Sunset
+			{0x0F0C29, 0xFF2BD6},   // Neon
+			{0x00121F, 0x1FB58F},   // Aurora
+			{0x02030A, 0x23386B},   // Night
+			{0x9FB8FF, 0xFFD1E8},   // Pastel
+			{0x140000, 0xB3122E},   // Blood
+	};
+	private static final double[][] STARS = new double[110][];
+
+	static {
+		Random r = new Random(7);
+		for (int i = 0; i < STARS.length; i++) {
+			double y = 0.06 + r.nextDouble() * 0.94;
+			double th = r.nextDouble() * Math.PI * 2;
+			double h = Math.sqrt(1 - y * y);
+			STARS[i] = new double[]{h * Math.cos(th), y, h * Math.sin(th), r.nextDouble() * 6.28};
+		}
+	}
+
+	private final Setting mode = mode("Sky", 0, "Sunset", "Neon", "Aurora", "Night", "Pastel", "Blood");
+	private final Setting opacity = num("Opacity", 0.45, 0.1, 0.9, 0.05);
+	private final Setting stars = bool("Stars", true);
+	private final Setting bands = bool("Aurora bands", true);
+
+	public SkyTint() {
+		super("Sky Tint", "Красивое небо: градиент (Sunset, Neon, Aurora, Night, Pastel, Blood), сияние и звёзды. Это оверлей.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		if (mc.world.getRegistryKey() != World.OVERWORLD) return;
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		double focal = (H / 2.0) / Math.tan(Math.toRadians(mc.options.getFov().getValue()) / 2.0);
+		int hy = (int) (H / 2.0 - Math.tan(Math.toRadians(mc.player.getPitch())) * focal);
+		if (hy <= 2) return;
+		hy = Math.min(hy, H);
+
+		int m = Math.max(0, Math.min(PAL.length - 1, mode.asInt()));
+		int top = PAL[m][0], hor = PAL[m][1];
+		double op = opacity.get();
+		double t = System.nanoTime() / 1e9;
+
+		int n = 32;
+		for (int i = 0; i < n; i++) {
+			int y0 = hy * i / n, y1 = hy * (i + 1) / n;
+			double k = (i + 0.5) / n;
+			int a = (int) (op * 255 * (0.30 + 0.70 * k));
+			ctx.fill(0, y0, W, y1, Ui.alpha(Ui.lerp(top, hor, k), a));
+		}
+
+		if (bands.on() && (m == 1 || m == 2)) {
+			int bh = Math.max(6, (int) (hy * 0.32));
+			for (int x = 0; x < W; x += 3) {
+				double wave = Math.sin(x * 0.020 + t * 0.8) * 0.5 + Math.sin(x * 0.047 - t * 0.55) * 0.5;
+				int cy = (int) (hy * 0.30 + wave * hy * 0.12);
+				int col = m == 2 ? Ui.lerp(0x2BFF9A, 0x6A5CFF, (Math.sin(x * 0.01 + t * 0.3) + 1) / 2)
+						: Ui.lerp(0xFF2BD6, 0x2BE0FF, (Math.sin(x * 0.01 + t * 0.3) + 1) / 2);
+				ctx.fill(x, cy, x + 3, cy + bh, Ui.alpha(col, 0x30));
+				ctx.fill(x, cy + bh / 3, x + 3, cy + bh * 2 / 3, Ui.alpha(col, 0x45));
+			}
+		}
+
+		if (stars.on() && (m == 1 || m == 2 || m == 3 || m == 5)) {
+			Vec3d eye = mc.player.getEyePos();
+			for (double[] s : STARS) {
+				int[] sp = Projector.project(eye.add(s[0] * 200, s[1] * 200, s[2] * 200));
+				if (sp == null || sp[1] >= hy - 2) continue;
+				double tw = 0.5 + 0.5 * Math.sin(t * 2.0 + s[3]);
+				int a = (int) (90 + 165 * tw);
+				ctx.fill(sp[0], sp[1], sp[0] + 1, sp[1] + 1, Ui.alpha(0xFFFFFF, a));
+				if (tw > 0.85) ctx.fill(sp[0] - 1, sp[1], sp[0] + 2, sp[1] + 1, Ui.alpha(0xFFFFFF, 0x50));
+			}
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.update.Updater;
+
+public class AutoUpdate extends Feature {
+	private final Setting install = bool("Install", true);
+	private boolean checked;
+
+	public AutoUpdate() {
+		super("Auto Update", "Проверяет новую версию мода на GitHub при заходе в мир, скачивает её и ставит при выходе из игры.", Category.UTILITY, false);
+		this.enabled = true;
+	}
+
+	@Override
+	public void onEnable() {
+		Updater.check(install.on(), true);
+	}
+
+	@Override
+	public void onTick() {
+		if (checked) return;
+		checked = true;
+		Updater.check(install.on(), false);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Projector;
+import com.fantikolistik.util.Ui;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.util.math.Vec3d;
+
+/**
+ * Парящие в небе светящиеся 3D-кристаллы. Каждая модель - каркас из вершин и рёбер,
+ * который вращается в пространстве и проецируется на экран (рисуется поверх картинки).
+ */
+public class SkyCrystals extends Feature {
+	private final Setting count = num("Count", 14, 1, 40, 1);
+	private final Setting size = num("Size", 0.4, 0.1, 1.5, 0.05);
+	private final Setting range = num("Range", 22, 8, 40, 2);
+	private final Setting speed = num("Speed", 1.0, 0.2, 3.0, 0.1);
+	private final Setting model = mode("Model", 0, "Crystal", "Cube", "Diamond");
+	private final Setting color = mode("Color", 1, "White", "Ice", "Purple", "Pink", "Gold", "Rainbow");
+	private final Setting glow = bool("Glow", true);
+	private final Setting skyOnly = bool("Sky only", true);
+
+	private static final class Cr {
+		Vec3d pos, vel;
+		double rx, ry, rz, vx, vy, vz, size;
+		int id;
+	}
+
+	private final Random rnd = new Random();
+	private final List<Cr> list = new ArrayList<>();
+	private long lastNs;
+	private int nextId;
+
+	// модели: вершины и рёбра
+	private static final double[][] V_CUBE = {{-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1}, {-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}};
+	private static final int[][] E_CUBE = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+	private static final double[][] V_DIAMOND = {{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1.5, 0}, {0, -1.5, 0}};
+	private static final int[][] E_DIAMOND = {{0, 2}, {2, 1}, {1, 3}, {3, 0}, {4, 0}, {4, 1}, {4, 2}, {4, 3}, {5, 0}, {5, 1}, {5, 2}, {5, 3}};
+	private static final double[][] V_CRYSTAL = new double[8][];
+	private static final int[][] E_CRYSTAL = new int[18][];
+
+	static {
+		for (int i = 0; i < 6; i++) {
+			double a = Math.PI * 2 * i / 6;
+			V_CRYSTAL[i] = new double[]{Math.cos(a) * 0.75, 0, Math.sin(a) * 0.75};
+		}
+		V_CRYSTAL[6] = new double[]{0, 1.7, 0};
+		V_CRYSTAL[7] = new double[]{0, -1.7, 0};
+		int k = 0;
+		for (int i = 0; i < 6; i++) {
+			E_CRYSTAL[k++] = new int[]{i, (i + 1) % 6};
+			E_CRYSTAL[k++] = new int[]{6, i};
+			E_CRYSTAL[k++] = new int[]{7, i};
+		}
+	}
+
+	public SkyCrystals() {
+		super("Sky Crystals", "Светящиеся 3D-кристаллы парят в небе и вращаются (каркасная модель, рисуется поверх картинки).", Category.VISUALS, false);
+	}
+
+	private void respawn(Cr c) {
+		Vec3d eye = mc.player.getEyePos();
+		double ang = rnd.nextDouble() * Math.PI * 2;
+		double d = range.get() * (0.35 + 0.65 * rnd.nextDouble());
+		c.pos = eye.add(Math.cos(ang) * d, 2 + rnd.nextDouble() * range.get() * 0.6, Math.sin(ang) * d);
+		c.vel = new Vec3d((rnd.nextDouble() - 0.5) * 0.6, (rnd.nextDouble() - 0.5) * 0.25, (rnd.nextDouble() - 0.5) * 0.6);
+		c.rx = rnd.nextDouble() * 6.28;
+		c.ry = rnd.nextDouble() * 6.28;
+		c.rz = rnd.nextDouble() * 6.28;
+		c.vx = (rnd.nextDouble() - 0.5) * 1.6;
+		c.vy = (rnd.nextDouble() - 0.5) * 1.6 + 0.4;
+		c.vz = (rnd.nextDouble() - 0.5) * 1.6;
+		c.size = size.get() * (0.6 + 0.8 * rnd.nextDouble());
+		c.id = nextId++;
+	}
+
+	private static Vec3d rotate(double x, double y, double z, double rx, double ry, double rz) {
+		double cy = Math.cos(rx), sy = Math.sin(rx);
+		double y1 = y * cy - z * sy, z1 = y * sy + z * cy;
+		double cx = Math.cos(ry), sx = Math.sin(ry);
+		double x2 = x * cx + z1 * sx, z2 = -x * sx + z1 * cx;
+		double cz = Math.cos(rz), sz = Math.sin(rz);
+		return new Vec3d(x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2);
+	}
+
+	private int baseColor(Cr c, double t) {
+		return switch (color.asInt()) {
+			case 1 -> 0xCFEFFF;
+			case 2 -> 0xE0C8FF;
+			case 3 -> 0xFFC8E8;
+			case 4 -> 0xFFE9A8;
+			case 5 -> Ui.hsv(t * 0.1 + c.id * 0.13, 0.45, 1.0);
+			default -> 0xFFFFFF;
+		};
+	}
+
+	private int glowColor(Cr c, double t) {
+		return switch (color.asInt()) {
+			case 1 -> 0x3AA0FF;
+			case 2 -> 0xB44CFF;
+			case 3 -> 0xFF4CA8;
+			case 4 -> 0xFFB300;
+			case 5 -> Ui.hsv(t * 0.1 + c.id * 0.13, 0.9, 1.0);
+			default -> 0x9AB8FF;
+		};
+	}
+
+	private static void line(DrawContext ctx, int x0, int y0, int x1, int y1, int core, int glowCol, boolean glow) {
+		int dx = x1 - x0, dy = y1 - y0;
+		int steps = Math.min(220, Math.max(Math.abs(dx), Math.abs(dy)));
+		if (steps == 0) return;
+		for (int i = 0; i <= steps; i++) {
+			int x = x0 + dx * i / steps, y = y0 + dy * i / steps;
+			if (glow && i % 3 == 0) ctx.fill(x - 1, y - 1, x + 2, y + 2, glowCol);
+			ctx.fill(x, y, x + 1, y + 1, core);
+		}
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		if (skyOnly.on() && !mc.world.isSkyVisible(mc.player.getBlockPos())) return;
+
+		long now = System.nanoTime();
+		double dt = lastNs == 0 ? 0.016 : Math.min(0.1, (now - lastNs) / 1e9);
+		lastNs = now;
+		double t = now / 1e9;
+
+		while (list.size() < count.asInt()) {
+			Cr c = new Cr();
+			respawn(c);
+			list.add(c);
+		}
+		while (list.size() > count.asInt()) list.remove(list.size() - 1);
+
+		Vec3d eye = mc.player.getEyePos();
+		double maxDist = range.get() + 6;
+		for (Cr c : list) {
+			double sp = speed.get() * dt;
+			c.pos = c.pos.add(c.vel.multiply(sp));
+			c.rx += c.vx * sp;
+			c.ry += c.vy * sp;
+			c.rz += c.vz * sp;
+			double dist = c.pos.distanceTo(eye);
+			if (dist > maxDist || c.pos.y < eye.y + 0.5) {
+				respawn(c);
+				continue;
+			}
+
+			double[][] V;
+			int[][] E;
+			switch (model.asInt()) {
+				case 1 -> { V = V_CUBE; E = E_CUBE; }
+				case 2 -> { V = V_DIAMOND; E = E_DIAMOND; }
+				default -> { V = V_CRYSTAL; E = E_CRYSTAL; }
+			}
+			int[][] pts = new int[V.length][];
+			boolean ok = true;
+			for (int i = 0; i < V.length; i++) {
+				Vec3d r = rotate(V[i][0], V[i][1], V[i][2], c.rx, c.ry, c.rz);
+				pts[i] = Projector.project(c.pos.add(r.multiply(c.size)));
+				if (pts[i] == null) { ok = false; break; }
+			}
+			if (!ok) continue;
+
+			double fade = Math.max(0.25, Math.min(1.0, 1.0 - dist / maxDist));
+			int core = Ui.alpha(baseColor(c, t), (int) (255 * fade));
+			int glowCol = Ui.alpha(glowColor(c, t), (int) (0x45 * fade));
+			for (int[] e : E) {
+				line(ctx, pts[e[0]][0], pts[e[0]][1], pts[e[1]][0], pts[e[1]][1], core, glowCol, glow.on());
+			}
+		}
+	}
+
+	@Override
+	public void onDisable() {
+		list.clear();
+		lastNs = 0;
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.util.Locale;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.util.hit.EntityHitResult;
+
+public class TargetHud extends Feature {
+	private final Setting offX = num("Offset X", 12, -200, 200, 4);
+	private final Setting offY = num("Offset Y", 12, -200, 200, 4);
+
+	public TargetHud() {
+		super("Target HUD", "Показывает имя и здоровье цели, на которую ты навёл прицел.", Category.RENDER, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		if (mc.crosshairTarget instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity le) {
+			int cx = mc.getWindow().getScaledWidth() / 2 + offX.asInt();
+			int cy = mc.getWindow().getScaledHeight() / 2 + offY.asInt();
+			ctx.drawTextWithShadow(mc.textRenderer, le.getName().getString(), cx, cy, 0xFFFFFFFF);
+			String hp = String.format(Locale.ROOT, "HP: %.1f / %.1f", le.getHealth(), le.getMaxHealth());
+			float ratio = le.getHealth() / Math.max(1f, le.getMaxHealth());
+			ctx.drawTextWithShadow(mc.textRenderer, hp, cx, cy + 10, ratio < 0.3f ? 0xFFFF5566 : 0xFF55FF77);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.item.Items;
+
+public class ScopeOverlay extends Feature {
+	private final Setting strength = num("Strength", 0.6, 0.1, 1.0, 0.1);
+	private final Setting size = num("Size", 20, 5, 40, 5);
+	private final Setting always = bool("Always", false);
+
+	public ScopeOverlay() {
+		super("Scope Overlay", "Тёмная виньетка по краям экрана при зуме или подзорной трубе (или всегда).", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		boolean zoom = false;
+		for (Feature f : FeatureManager.ALL) {
+			if (f instanceof Zoom && f.enabled) zoom = true;
+		}
+		boolean scope = mc.player.isUsingItem() && mc.player.getActiveItem().isOf(Items.SPYGLASS);
+		if (!always.on() && !zoom && !scope) return;
+
+		int W = mc.getWindow().getScaledWidth(), H = mc.getWindow().getScaledHeight();
+		int steps = 16;
+		int w = Math.max(1, size.asInt() / steps + 1);
+		for (int i = 0; i < steps; i++) {
+			int a = (int) (strength.get() * 255 * (1.0 - (double) i / steps));
+			int col = (a << 24);
+			ctx.fill(i * w, 0, (i + 1) * w, H, col);
+			ctx.fill(W - (i + 1) * w, 0, W - i * w, H, col);
+			ctx.fill(0, i * w, W, (i + 1) * w, col);
+			ctx.fill(0, H - (i + 1) * w, W, H - i * w, col);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Targets;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.util.Hand;
+
+public class KillAura extends Feature {
+	private final Setting range = num("Range", 3.0, 1.0, 6.0, 0.1);
+	private final Setting charge = num("Charge", 0.95, 0.5, 1.0, 0.05);
+	private final Setting players = bool("Players", true);
+	private final Setting mobs = bool("Mobs", true);
+	private final Setting walls = bool("Through walls", true);
+
+	public KillAura() {
+		super("Aura", "Бьёт ближайшего игрока/моба в зоне досягаемости, когда кулдаун удара заряжен (каждый удар полный).", Category.COMBAT, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (mc.currentScreen != null || !p.isAlive()) return;
+		if (p.getAttackCooldownProgress(0.5f) < charge.get()) return;
+		if (!Criticals.allow(p)) return;
+
+		LivingEntity target = Targets.nearest(range.get(), players.on(), mobs.on(), walls.on());
+		if (target == null) return;
+
+		mc.interactionManager.attackEntity(p, target);
+		p.swingHand(Hand.MAIN_HAND);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+
+/** Своё главное меню с видео-фоном. Включается и выключается этой карточкой. */
+public class MainMenu extends Feature {
+	/** true, пока пользователь выбрал "Оригинальное меню". */
+	public static boolean useOriginal;
+
+	private final Setting video = bool("Video", true);
+	private final Setting dim = num("Dim", 0.30, 0.0, 0.9, 0.05);
+	private final Setting speed = num("Speed", 1.0, 0.5, 2.0, 0.25);
+
+	public MainMenu() {
+		super("Main Menu", "Своё главное меню с видео-фоном (кнопка «Оригинальное меню» вверху возвращает стандартное).", Category.VISUALS, false);
+		this.enabled = true;
+	}
+
+	public static boolean active() {
+		MainMenu m = FeatureManager.find(MainMenu.class);
+		return m != null && m.enabled && !useOriginal;
+	}
+
+	public static boolean featureOn() {
+		MainMenu m = FeatureManager.find(MainMenu.class);
+		return m != null && m.enabled;
+	}
+
+	public static boolean videoOn() {
+		MainMenu m = FeatureManager.find(MainMenu.class);
+		return m == null || m.video.on();
+	}
+
+	public static double dimValue() {
+		MainMenu m = FeatureManager.find(MainMenu.class);
+		return m == null ? 0.3 : m.dim.get();
+	}
+
+	public static double speedValue() {
+		MainMenu m = FeatureManager.find(MainMenu.class);
+		return m == null ? 1.0 : m.speed.get();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.util.HashSet;
+import java.util.Set;
+import net.minecraft.client.sound.PositionedSoundInstance;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.sound.SoundEvent;
+import net.minecraft.sound.SoundEvents;
+
+public class HitSounds extends Feature {
+	private final Setting sound = mode("Sound", 0, "Orb", "Ding", "Anvil", "Crit");
+	private final Setting pitch = num("Pitch", 1.0, 0.5, 2.0, 0.1);
+	private final Setting range = num("Range", 6, 3, 10, 1);
+	private final Set<Integer> hit = new HashSet<>();
+
+	public HitSounds() {
+		super("Hit Sounds", "Свой звук, когда ты попадаешь по цели.", Category.VISUALS, false);
+	}
+
+	private SoundEvent event() {
+		return switch (sound.asInt()) {
+			case 1 -> SoundEvents.ENTITY_ARROW_HIT_PLAYER;
+			case 2 -> SoundEvents.BLOCK_ANVIL_LAND;
+			case 3 -> SoundEvents.ENTITY_PLAYER_ATTACK_CRIT;
+			default -> SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP;
+		};
+	}
+
+	@Override
+	public void onTick() {
+		if (hit.size() > 256) hit.clear();
+		boolean swinging = mc.player.handSwinging || mc.options.attackKey.isPressed();
+		for (Entity e : mc.world.getEntities()) {
+			if (!(e instanceof LivingEntity le) || le == mc.player) continue;
+			if (le.hurtTime >= 9) {
+				if (swinging && mc.player.distanceTo(le) <= range.get() && hit.add(le.getId())) {
+					mc.getSoundManager().play(PositionedSoundInstance.master(event(), (float) pitch.get()));
+				}
+			} else if (le.hurtTime == 0) {
+				hit.remove(le.getId());
+			}
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Fx;
+
+public class JumpCircles extends Feature {
+	private final Setting style = mode("Style", 4, Fx.NAMES);
+	private final Setting radius = num("Radius", 1.0, 0.5, 3.0, 0.1);
+	private final Setting points = num("Points", 24, 8, 48, 4);
+	private boolean wasGround = true;
+
+	public JumpCircles() {
+		super("Jump Circles", "При прыжке вокруг ног расходится кольцо из частиц.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onTick() {
+		boolean g = mc.player.isOnGround();
+		if (wasGround && !g && mc.player.getVelocity().y > 0.1) {
+			int n = points.asInt();
+			for (int i = 0; i < n; i++) {
+				double a = 2 * Math.PI * i / n;
+				double c = Math.cos(a), s = Math.sin(a);
+				Fx.spawn(style.asInt(), mc.player.getX() + c * 0.3, mc.player.getY() + 0.05, mc.player.getZ() + s * 0.3,
+						c * radius.get() * 0.12, 0.0, s * radius.get() * 0.12);
+			}
+		}
+		wasGround = g;
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.util.HashSet;
+import java.util.Set;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.player.PlayerEntity;
+
+public class PlayerEsp extends Feature {
+	private final Setting range = num("Range", 128, 16, 256, 16);
+	private final Setting mobs = bool("Mobs", false);
+	private final Set<Integer> lit = new HashSet<>();
+
+	public PlayerEsp() {
+		super("Player ESP", "Подсвечивает игроков (и мобов, если включено) контуром сквозь стены.", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onTick() {
+		for (Entity e : mc.world.getEntities()) {
+			if (e == mc.player || !(e instanceof LivingEntity) || e instanceof ArmorStandEntity) continue;
+			boolean wanted = (e instanceof PlayerEntity || mobs.on()) && mc.player.distanceTo(e) <= range.get();
+			if (wanted) {
+				e.setGlowing(true);
+				lit.add(e.getId());
+			} else if (lit.remove(e.getId())) {
+				e.setGlowing(false);
+			}
+		}
+	}
+
+	@Override
+	public void onDisable() {
+		if (mc.world != null) {
+			for (Entity e : mc.world.getEntities()) {
+				if (lit.contains(e.getId())) e.setGlowing(false);
+			}
+		}
+		lit.clear();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import com.fantikolistik.util.UseHold;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.item.ItemStack;
+
+public class AutoEat extends Feature {
+	private final Setting hunger = num("Hunger", 14, 1, 19, 1);
+	private final Setting gapples = bool("Gapples", false);
+	private final Setting bad = bool("Bad food", false);
+	private final UseHold hold = new UseHold();
+
+	public AutoEat() {
+		super("Auto Eat", "Когда голод упал до порога, сам берёт еду из хотбара, съедает и возвращает слот.", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onDisable() {
+		hold.stop();
+	}
+
+	private boolean isFood(ItemStack s) {
+		if (s.isEmpty() || s.get(DataComponentTypes.FOOD) == null) return false;
+		String id = InvUtil.idPath(s);
+		if (!gapples.on() && id.contains("golden_apple")) return false;
+		if (!bad.on() && (id.equals("rotten_flesh") || id.equals("spider_eye") || id.equals("poisonous_potato")
+				|| id.equals("pufferfish") || id.equals("chorus_fruit"))) return false;
+		return true;
+	}
+
+	@Override
+	public void onTick() {
+		if (hold.active()) { hold.tick(); return; }
+		if (mc.currentScreen != null || mc.player.isUsingItem()) return;
+		if (mc.player.getHungerManager().getFoodLevel() > hunger.get()) return;
+		int slot = InvUtil.findHotbar(this::isFood);
+		if (slot == -1) return;
+		hold.start(slot);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+
+/** Тема меню. Клик по карточке или бинд переключает цвет. Прозрачность задаётся настройкой. */
+public class GuiTheme extends Feature {
+	private static final int[] COLORS = {0xFFB44CFF, 0xFF4C9AFF, 0xFF55FF77, 0xFFFF5566, 0xFFFFA24C, 0xFFFF6EC7};
+	private final Setting accent = mode("Accent", 0, "Purple", "Blue", "Green", "Red", "Orange", "Pink");
+	private final Setting opacity = num("Opacity", 0.7, 0.3, 1.0, 0.05);
+
+	public GuiTheme() {
+		super("GUI Theme", "Цвет и прозрачность меню. Клик или бинд = следующий цвет.", Category.VISUALS, true);
+	}
+
+	@Override
+	protected void trigger() {
+		accent.adjust(1);
+	}
+
+	public static int accentColor() {
+		GuiTheme t = FeatureManager.find(GuiTheme.class);
+		return t == null ? COLORS[0] : COLORS[Math.max(0, Math.min(COLORS.length - 1, t.accent.asInt()))];
+	}
+
+	public static int alpha() {
+		GuiTheme t = FeatureManager.find(GuiTheme.class);
+		return t == null ? 0xB0 : (int) (t.opacity.get() * 255);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.util.Hand;
+
+public class WindBoost extends Feature {
+	private final Setting maceAfter = bool("Mace after", true);
+
+	public WindBoost() {
+		super("Wind Boost", "По бинду бросает ветряной заряд под себя (взлёт), затем берёт булаву для смэша.", Category.COMBAT, true);
+	}
+
+	@Override
+	protected void trigger() {
+		ClientPlayerEntity p = mc.player;
+		int wind = InvUtil.findHotbar(s -> s.isOf(Items.WIND_CHARGE));
+		if (wind == -1) {
+			info("§dFantikolistik §cВетряной заряд не найден в хотбаре");
+			return;
+		}
+		int prev = InvUtil.selected();
+		float oldPitch = p.getPitch();
+		InvUtil.select(wind);
+		p.setPitch(90.0f);
+		mc.interactionManager.interactItem(p, Hand.MAIN_HAND);
+		p.setPitch(oldPitch);
+
+		int target = prev;
+		if (maceAfter.on()) {
+			int mace = InvUtil.findHotbar(s -> s.isOf(Items.MACE));
+			if (mace != -1) target = mace;
+		}
+		InvUtil.select(target);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Projector;
+import com.fantikolistik.util.WaypointStore;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.util.math.Vec3d;
+
+public class WaypointsHud extends Feature {
+	private final Setting maxDist = num("Max distance", 1000, 50, 5000, 50);
+
+	public WaypointsHud() {
+		super("Waypoints", "Сохранённые точки с названием и расстоянием на экране. Команды: /wp add|del|list <имя>.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		String dim = mc.world.getRegistryKey().getValue().toString();
+		for (WaypointStore.Waypoint w : WaypointStore.all()) {
+			if (!w.dim().equals(dim)) continue;
+			Vec3d pos = new Vec3d(w.x(), w.y() + 1.0, w.z());
+			double dist = mc.player.getEyePos().distanceTo(pos);
+			if (dist > maxDist.get()) continue;
+			int[] sp = Projector.project(pos);
+			if (sp == null) continue;
+			String text = w.name() + "  " + (int) dist + "m";
+			int tw = mc.textRenderer.getWidth(text);
+			ctx.fill(sp[0] - tw / 2 - 2, sp[1] - 1, sp[0] + tw / 2 + 2, sp[1] + 9, 0x90000000);
+			ctx.drawTextWithShadow(mc.textRenderer, text, sp[0] - tw / 2, sp[1], 0xFFFFD866);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import com.fantikolistik.util.UseHold;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.Items;
+
+public class AutoGap extends Feature {
+	private final Setting health = num("Health", 10, 1, 20, 1);
+	private final Setting cooldown = num("Cooldown", 100, 20, 400, 20);
+	private final Setting enchanted = bool("Enchanted", false);
+	private final UseHold hold = new UseHold();
+	private int cd;
+
+	public AutoGap() {
+		super("Auto Gap", "Когда здоровье упало до порога, сам берёт золотое яблоко из хотбара, съедает его и возвращает слот.", Category.COMBAT, false);
+	}
+
+	@Override
+	public void onDisable() {
+		hold.stop();
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (hold.active()) { hold.tick(); return; }
+		if (cd > 0) { cd--; return; }
+		if (mc.currentScreen != null || p.isUsingItem()) return;
+		if (p.getHealth() + p.getAbsorptionAmount() > health.get()) return;
+		int slot = InvUtil.findHotbar(s -> s.isOf(Items.GOLDEN_APPLE) || (enchanted.on() && s.isOf(Items.ENCHANTED_GOLDEN_APPLE)));
+		if (slot == -1) return;
+		hold.start(slot);
+		cd = cooldown.asInt();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.network.ClientPlayerEntity;
+
+public class AutoSprint extends Feature {
+	private final Setting minFood = num("Min food", 7, 0, 20, 1);
+	private final Setting whileUsing = bool("While using", false);
+
+	public AutoSprint() {
+		super("Auto Sprint", "Автоматический бег при движении вперёд.", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (p.isSneaking() || p.horizontalCollision) return;
+		if (p.isUsingItem() && !whileUsing.on()) return;
+		if (p.getHungerManager().getFoodLevel() < minFood.get()) return;
+		if (mc.options.forwardKey.isPressed()) p.setSprinting(true);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import java.util.List;
+
+/** Переключает сохранённые профили по кругу. Профили создаются командой /profile save <имя>. */
+public class ProfilesFeature extends Feature {
+	private int index = -1;
+
+	public ProfilesFeature() {
+		super("Profiles", "По бинду переключает следующий профиль настроек. Команды: /profile save|load|list <имя>.", Category.UTILITY, true);
+	}
+
+	@Override
+	protected void trigger() {
+		List<String> list = FeatureManager.listProfiles();
+		if (list.isEmpty()) {
+			info("§dFantikolistik §cНет профилей. Создай: /profile save <имя>");
+			return;
+		}
+		index = (index + 1) % list.size();
+		String name = list.get(index);
+		if (FeatureManager.loadProfile(name)) info("§dFantikolistik§f: профиль §a" + name);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.util.Hand;
+
+public class ElytraBoost extends Feature {
+	private final Setting minSpeed = num("Min speed", 1.0, 0.3, 2.0, 0.1);
+	private final Setting cooldown = num("Cooldown", 40, 10, 100, 5);
+	private int cd;
+
+	public ElytraBoost() {
+		super("Elytra Boost", "В полёте на элитрах сам использует фейерверк, когда скорость упала ниже порога.", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (cd > 0) { cd--; return; }
+		String pose = p.getPose().name();
+		if (!pose.equals("GLIDING") && !pose.equals("FALL_FLYING")) return;
+		if (p.getVelocity().length() >= minSpeed.get()) return;
+
+		if (p.getOffHandStack().isOf(Items.FIREWORK_ROCKET)) {
+			mc.interactionManager.interactItem(p, Hand.OFF_HAND);
+			cd = cooldown.asInt();
+			return;
+		}
+		int slot = InvUtil.findHotbar(s -> s.isOf(Items.FIREWORK_ROCKET));
+		if (slot == -1) return;
+		int prev = InvUtil.selected();
+		InvUtil.select(slot);
+		mc.interactionManager.interactItem(p, Hand.MAIN_HAND);
+		InvUtil.select(prev);
+		cd = cooldown.asInt();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+
+public class Zoom extends Feature {
+	private final Setting fov = num("FOV", 30, 30, 90, 5);
+	private int old = -1;
+
+	public Zoom() {
+		super("Zoom", "Приближение камеры (меняет угол обзора). Выключи, чтобы вернуть обычный.", Category.RENDER, false);
+	}
+
+	@Override
+	public void onTick() {
+		int cur = mc.options.getFov().getValue();
+		if (old == -1) old = cur;
+		if (cur != fov.asInt()) mc.options.getFov().setValue(fov.asInt());
+	}
+
+	@Override
+	public void onDisable() {
+		if (old != -1) mc.options.getFov().setValue(old);
+		old = -1;
+	}
+
+	@Override
+	public void onShutdown() {
+		onDisable();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.util.concurrent.ThreadLocalRandom;
+
+public class AntiAfk extends Feature {
+	private final Setting interval = num("Interval", 200, 40, 1200, 20);
+	private final Setting action = mode("Action", 2, "Look", "Jump", "Both");
+	private int timer;
+	private boolean jumpPressed;
+
+	public AntiAfk() {
+		super("Anti AFK", "Раз в несколько секунд чуть поворачивает камеру и/или прыгает, чтобы не кикало за простой.", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onDisable() {
+		if (jumpPressed) mc.options.jumpKey.setPressed(false);
+		jumpPressed = false;
+	}
+
+	@Override
+	public void onTick() {
+		if (jumpPressed) {
+			mc.options.jumpKey.setPressed(false);
+			jumpPressed = false;
+		}
+		if (mc.currentScreen != null) return;
+		if (timer++ < interval.asInt()) return;
+		timer = 0;
+		int a = action.asInt();
+		if (a == 0 || a == 2) {
+			mc.player.setYaw(mc.player.getYaw() + (float) ThreadLocalRandom.current().nextDouble(-4.0, 4.0));
+		}
+		if ((a == 1 || a == 2) && mc.player.isOnGround()) {
+			mc.options.jumpKey.setPressed(true);
+			jumpPressed = true;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.projectile.FishingBobberEntity;
+import net.minecraft.item.Items;
+import net.minecraft.util.Hand;
+
+public class AutoFish extends Feature {
+	private final Setting recast = num("Recast delay", 20, 5, 60, 5);
+	private final Setting bite = num("Bite power", 0.05, 0.02, 0.2, 0.01);
+	private int timer;
+	private int age;
+
+	public AutoFish() {
+		super("Auto Fish", "С удочкой в руке сама забрасывает, подсекает при поклёвке и забрасывает снова.", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (timer > 0) { timer--; return; }
+		Hand hand = p.getMainHandStack().isOf(Items.FISHING_ROD) ? Hand.MAIN_HAND
+				: (p.getOffHandStack().isOf(Items.FISHING_ROD) ? Hand.OFF_HAND : null);
+		if (hand == null) return;
+
+		FishingBobberEntity hook = p.fishHook;
+		if (hook == null) {
+			mc.interactionManager.interactItem(p, hand);
+			timer = recast.asInt();
+			age = 0;
+			return;
+		}
+		age++;
+		if (age < 30) return;
+		if (hook.isTouchingWater() && hook.getVelocity().y < -bite.get()) {
+			mc.interactionManager.interactItem(p, hand);
+			timer = recast.asInt();
+			age = 0;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.block.BlockState;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.BlockItem;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+
+public class Scaffold extends Feature {
+	private static final Direction[] DIRS = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
+	private final Setting delay = num("Delay", 0, 0, 5, 1);
+	private final Setting swapBack = bool("Swap back", true);
+	private int cd;
+
+	public Scaffold() {
+		super("Scaffold", "Сам ставит блоки под ногами при ходьбе (мост). Нужны блоки в хотбаре.", Category.MOVEMENT, false);
+	}
+
+	private boolean usable(ItemStack st) {
+		if (st.isEmpty() || !(st.getItem() instanceof BlockItem bi)) return false;
+		String id = InvUtil.idPath(st);
+		if (id.contains("sand") || id.contains("gravel") || id.contains("powder") || id.contains("anvil") || id.contains("tnt") || id.contains("egg")) return false;
+		return bi.getBlock().getDefaultState().isFullCube(mc.world, BlockPos.ORIGIN);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (mc.currentScreen != null) return;
+		if (cd > 0) { cd--; return; }
+
+		BlockPos below = p.getBlockPos().down();
+		BlockState bs = mc.world.getBlockState(below);
+		if (!bs.isReplaceable()) return;
+
+		Direction side = null;
+		BlockPos neighbor = null;
+		for (Direction d : DIRS) {
+			BlockPos n = below.offset(d);
+			BlockState ns = mc.world.getBlockState(n);
+			if (!ns.isAir() && !ns.isReplaceable()) {
+				side = d.getOpposite();
+				neighbor = n;
+				break;
+			}
+		}
+		if (neighbor == null) {
+			BlockPos n = below.down();
+			BlockState ns = mc.world.getBlockState(n);
+			if (!ns.isAir() && !ns.isReplaceable()) {
+				side = Direction.UP;
+				neighbor = n;
+			}
+		}
+		if (neighbor == null) return;
+
+		int prev = InvUtil.selected();
+		if (!usable(p.getMainHandStack())) {
+			int slot = InvUtil.findHotbar(this::usable);
+			if (slot == -1) return;
+			InvUtil.select(slot);
+		}
+		Vec3d hit = Vec3d.ofCenter(neighbor).add(Vec3d.of(side.getVector()).multiply(0.5));
+		mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(hit, side, neighbor, false));
+		p.swingHand(Hand.MAIN_HAND);
+		if (swapBack.on()) InvUtil.select(prev);
+		cd = delay.asInt();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Targets;
+import net.minecraft.client.network.ClientPlayerEntity;
+
+/** Aura и Auto PvP бьют только в момент, когда удар будет критическим (в падении). */
+public class Criticals extends Feature {
+	private final Setting autoJump = bool("Auto jump", false);
+	private final Setting jumpRange = num("Jump range", 4.0, 2.0, 6.0, 0.5);
+	private boolean pressed;
+
+	public Criticals() {
+		super("Criticals", "Aura/Auto PvP ждут падения для критического удара. Для крита нужно не бежать (выключи Auto Sprint).", Category.COMBAT, false);
+	}
+
+	/** Можно ли сейчас бить (true, если функция выключена или момент подходит). */
+	public static boolean allow(ClientPlayerEntity p) {
+		Criticals c = FeatureManager.find(Criticals.class);
+		if (c == null || !c.enabled) return true;
+		if (p.hasVehicle() || p.isClimbing() || p.isTouchingWater() || p.isInLava()) return true;
+		return !p.isOnGround() && p.fallDistance > 0.0f && p.getVelocity().y < 0;
+	}
+
+	@Override
+	public void onDisable() {
+		if (pressed) mc.options.jumpKey.setPressed(false);
+		pressed = false;
+	}
+
+	@Override
+	public void onTick() {
+		if (!autoJump.on()) return;
+		ClientPlayerEntity p = mc.player;
+		boolean want = mc.currentScreen == null && p.isOnGround() && Targets.nearest(jumpRange.get(), true, true) != null;
+		if (want) {
+			mc.options.jumpKey.setPressed(true);
+			pressed = true;
+		} else if (pressed) {
+			mc.options.jumpKey.setPressed(false);
+			pressed = false;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import com.fantikolistik.util.Targets;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.EntityHitResult;
+import net.minecraft.util.hit.HitResult;
+
+/**
+ * Режимы (как в BVXMaceSwap):
+ *  Hit      - навёл на цель: мод сам выбирает слот булавы, бьёт и возвращает слот обратно.
+ *  Hit+Swap - если в хотбаре есть копьё: удар копьём, затем свап на булаву и удар, возврат слота.
+ *             Если копья нет, работает как Hit.
+ */
+public class AutoMace extends Feature {
+	private final Setting mode = mode("Mode", 0, "Hit", "Hit+Swap");
+	private final Setting allEntities = bool("All entities", true);
+	private final Setting crosshair = bool("Crosshair", true);
+	private final Setting charge = num("Charge", 0.9, 0.0, 1.0, 0.05);
+	private final Setting onlyFalling = bool("Only falling", false);
+	private final Setting minFall = num("Min fall", 1.5, 1.0, 10.0, 0.5);
+	private final Setting spearReach = num("Spear reach", 4.5, 2.0, 6.0, 0.1);
+	private final Setting maceReach = num("Mace reach", 3.0, 2.0, 4.5, 0.1);
+	private final Setting swapDelay = num("Swap delay", 1, 0, 5, 1);
+
+	private int stage;   // 0 = ждём цель, 1 = после удара копьём ждём свап на булаву
+	private int timer;
+	private int cd;
+	private int prevSlot;
+	private int maceSlot;
+
+	public AutoMace() {
+		super("Auto Mace", "Навёл на цель: сам берёт булаву, бьёт и возвращает слот. Режим Hit+Swap: сначала копьё, потом булава.", Category.COMBAT, false);
+	}
+
+	@Override
+	public void onDisable() {
+		stage = 0;
+	}
+
+	private boolean valid(LivingEntity le) {
+		if (le == mc.player || !le.isAlive() || le instanceof ArmorStandEntity || com.fantikolistik.util.Friends.skip(le)) return false;
+		if (le instanceof PlayerEntity pl) return !pl.isSpectator();
+		return allEntities.on();
+	}
+
+	/** Цель под прицелом (или ближайшая, если Crosshair выключен). */
+	private LivingEntity pick(double reach) {
+		if (crosshair.on()) {
+			HitResult hr = mc.crosshairTarget;
+			if (hr instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity le
+					&& valid(le) && Targets.reachDist(le) <= reach) {
+				return le;
+			}
+			return null;
+		}
+		return Targets.nearest(reach, true, allEntities.on());
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+
+		if (stage == 1) {
+			if (timer > 0) { timer--; return; }
+			finishCombo(p);
+			return;
+		}
+
+		if (mc.currentScreen != null) return;
+		if (cd > 0) { cd--; return; }
+		if (p.getAttackCooldownProgress(0.5f) < charge.get()) return;
+
+		if (onlyFalling.on()) {
+			boolean falling = p.fallDistance >= minFall.get() && !p.isOnGround() && !p.isClimbing() && !p.isTouchingWater();
+			if (!falling) return;
+		}
+
+		maceSlot = InvUtil.findHotbar(s -> s.isOf(Items.MACE));
+		if (maceSlot == -1) return;
+
+		int spear = mode.asInt() == 1 ? InvUtil.findHotbar(InvUtil::isSpear) : -1;
+
+		if (spear != -1) {
+			LivingEntity t = pick(spearReach.get());
+			if (t == null) return;
+			prevSlot = InvUtil.selected();
+			InvUtil.select(spear);
+			mc.interactionManager.attackEntity(p, t);
+			p.swingHand(Hand.MAIN_HAND);
+			if (swapDelay.asInt() == 0) {
+				finishCombo(p);
+			} else {
+				stage = 1;
+				timer = swapDelay.asInt() - 1;
+			}
+		} else {
+			LivingEntity t = pick(maceReach.get());
+			if (t == null) return;
+			prevSlot = InvUtil.selected();
+			InvUtil.select(maceSlot);
+			mc.interactionManager.attackEntity(p, t);
+			p.swingHand(Hand.MAIN_HAND);
+			InvUtil.select(prevSlot);
+			cd = 10;
+		}
+	}
+
+	/** Свап на булаву, удар (если цель в зоне), возврат слота. */
+	private void finishCombo(ClientPlayerEntity p) {
+		stage = 0;
+		cd = 10;
+		InvUtil.select(maceSlot);
+		LivingEntity t = Targets.nearest(maceReach.get(), true, allEntities.on());
+		if (t != null) {
+			mc.interactionManager.attackEntity(p, t);
+			p.swingHand(Hand.MAIN_HAND);
+		}
+		InvUtil.select(prevSlot);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Friends;
+import com.fantikolistik.util.Projector;
+import java.util.Locale;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.util.math.Vec3d;
+
+public class Nametags extends Feature {
+	private final Setting range = num("Range", 64, 8, 128, 8);
+	private final Setting mobs = bool("Mobs", false);
+	private final Setting health = bool("Health", true);
+	private final Setting armor = bool("Armor", true);
+
+	public Nametags() {
+		super("Nametags", "Крупные таблички над игроками: ник, здоровье и броня (друзья выделены).", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		for (Entity e : mc.world.getEntities()) {
+			if (e == mc.player || !(e instanceof LivingEntity le) || e instanceof ArmorStandEntity) continue;
+			if (!(e instanceof PlayerEntity) && !mobs.on()) continue;
+			if (mc.player.distanceTo(e) > range.get()) continue;
+			int[] sp = Projector.project(new Vec3d(e.getX(), e.getY() + e.getHeight() + 0.45, e.getZ()));
+			if (sp == null) continue;
+
+			String name = le.getName().getString();
+			boolean friend = e instanceof PlayerEntity && Friends.isFriend(name);
+			StringBuilder sb = new StringBuilder(friend ? "* " + name : name);
+			if (health.on()) sb.append(String.format(Locale.ROOT, "  %.1f", le.getHealth()));
+			if (armor.on() && le.getArmor() > 0) sb.append("  A").append(le.getArmor());
+			String text = sb.toString();
+			int w = mc.textRenderer.getWidth(text);
+			int x = sp[0] - w / 2, y = sp[1] - 10;
+			ctx.fill(x - 2, y - 1, x + w + 2, y + 9, 0x90000000);
+			float ratio = le.getHealth() / Math.max(1f, le.getMaxHealth());
+			int col = friend ? 0xFF55FFFF : (ratio < 0.3f ? 0xFFFF5566 : (ratio < 0.6f ? 0xFFFFD866 : 0xFFFFFFFF));
+			ctx.drawTextWithShadow(mc.textRenderer, text, x, y, col);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.network.ClientPlayerEntity;
+
+/** Полёт в выживании без креатива: скорость игрока задаётся напрямую. */
+public class Fly extends Feature {
+	private final Setting speed = num("Speed", 0.6, 0.1, 3.0, 0.1);
+	private final Setting vertical = num("Vertical", 0.4, 0.1, 2.0, 0.1);
+	private final Setting hover = bool("Hover", true);
+
+	public Fly() {
+		super("Fly", "Полёт без креатива: WASD, пробел вверх, Shift вниз. На серверах без allow-flight кикает.", Category.MOVEMENT, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+
+		// Пока открыт экран (инвентарь, чат), просто висим на месте
+		if (mc.currentScreen != null) {
+			if (hover.on()) p.setVelocity(0, 0, 0);
+			return;
+		}
+
+		double yaw = Math.toRadians(p.getYaw());
+		double sin = Math.sin(yaw), cos = Math.cos(yaw);
+		double x = 0, z = 0;
+		if (mc.options.forwardKey.isPressed()) { x += -sin; z += cos; }
+		if (mc.options.backKey.isPressed())    { x += sin;  z += -cos; }
+		if (mc.options.leftKey.isPressed())    { x += cos;  z += sin; }
+		if (mc.options.rightKey.isPressed())   { x += -cos; z += -sin; }
+
+		double len = Math.sqrt(x * x + z * z);
+		if (len > 0) {
+			x = x / len * speed.get();
+			z = z / len * speed.get();
+		}
+
+		double y;
+		if (mc.options.jumpKey.isPressed()) y = vertical.get();
+		else if (mc.options.sneakKey.isPressed()) y = -vertical.get();
+		else y = hover.on() ? 0 : p.getVelocity().y;
+
+		p.setVelocity(x, y, z);
+		p.fallDistance = 0;
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.screen.GenericContainerScreenHandler;
+import net.minecraft.screen.slot.SlotActionType;
+
+public class ChestStealer extends Feature {
+	private final Setting delay = num("Delay", 1, 0, 5, 1);
+	private final Setting close = bool("Close when done", false);
+	private int idx;
+	private int timer;
+
+	public ChestStealer() {
+		super("Chest Stealer", "При открытии сундука или бочки сам забирает все предметы.", Category.UTILITY, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (!(p.currentScreenHandler instanceof GenericContainerScreenHandler h) || mc.currentScreen == null) {
+			idx = 0;
+			timer = 0;
+			return;
+		}
+		if (timer > 0) { timer--; return; }
+		int size = h.getRows() * 9;
+		for (int i = idx; i < size; i++) {
+			if (!h.getSlot(i).getStack().isEmpty()) {
+				mc.interactionManager.clickSlot(h.syncId, i, 0, SlotActionType.QUICK_MOVE, p);
+				idx = i + 1;
+				timer = delay.asInt();
+				return;
+			}
+		}
+		idx = size;
+		if (close.on()) p.closeHandledScreen();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.entity.attribute.EntityAttributeInstance;
+import net.minecraft.entity.attribute.EntityAttributes;
+
+public class Step extends Feature {
+	private final Setting height = num("Height", 1.0, 0.6, 2.5, 0.1);
+
+	public Step() {
+		super("Step", "Позволяет заходить на блоки выше обычного без прыжка.", Category.MOVEMENT, false);
+	}
+
+	private void apply(double value) {
+		if (mc.player == null) return;
+		EntityAttributeInstance inst = mc.player.getAttributeInstance(EntityAttributes.STEP_HEIGHT);
+		if (inst != null) inst.setBaseValue(value);
+	}
+
+	@Override
+	public void onTick() {
+		apply(height.get());
+	}
+
+	@Override
+	public void onDisable() {
+		apply(0.6);
+	}
+
+	@Override
+	public void onShutdown() {
+		apply(0.6);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.entity.player.PlayerEntity;
+
+public class Radar extends Feature {
+	private final Setting x = num("X", 4, 0, 800, 4);
+	private final Setting y = num("Y", 330, 0, 600, 4);
+	private final Setting size = num("Size", 80, 40, 160, 10);
+	private final Setting range = num("Range", 32, 8, 128, 8);
+	private final Setting mobs = bool("Mobs", false);
+
+	public Radar() {
+		super("Radar", "Мини-радар: точки игроков (и мобов) вокруг тебя, верх = куда ты смотришь.", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int s = size.asInt();
+		int bx = x.asInt(), by = y.asInt();
+		int cx = bx + s / 2, cy = by + s / 2;
+		ctx.fill(bx, by, bx + s, by + s, 0x80000000);
+		ctx.fill(cx, by, cx + 1, by + s, 0x40FFFFFF);
+		ctx.fill(bx, cy, bx + s, cy + 1, 0x40FFFFFF);
+		ctx.fill(cx - 1, cy - 1, cx + 2, cy + 2, 0xFFFFFFFF);
+
+		double yaw = Math.toRadians(mc.player.getYaw());
+		double fx = -Math.sin(yaw), fz = Math.cos(yaw);
+		double rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+		double scale = (s / 2.0 - 3) / range.get();
+
+		for (Entity e : mc.world.getEntities()) {
+			if (e == mc.player || !(e instanceof LivingEntity) || e instanceof ArmorStandEntity) continue;
+			boolean player = e instanceof PlayerEntity;
+			if (!player && !mobs.on()) continue;
+			double dx = e.getX() - mc.player.getX(), dz = e.getZ() - mc.player.getZ();
+			double px = (dx * rx + dz * rz) * scale;
+			double py = (dx * fx + dz * fz) * scale;
+			if (Math.abs(px) > s / 2.0 - 2 || Math.abs(py) > s / 2.0 - 2) continue;
+			int sx = cx + (int) px, sy = cy - (int) py;
+			ctx.fill(sx - 1, sy - 1, sx + 2, sy + 2, player ? 0xFFFF5566 : 0xFF55FF77);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.client.gui.screen.ingame.InventoryScreen;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.screen.slot.SlotActionType;
+
+public class AutoTotem extends Feature {
+	private final Setting health = num("Health", 20, 1, 20, 1);
+	private final Setting delaySetting = num("Delay", 2, 0, 10, 1);
+	private int delay;
+
+	public AutoTotem() {
+		super("Auto Totem", "Кладёт тотем бессмертия в левую руку (когда здоровье <= порога; 20 = всегда).", Category.COMBAT, false);
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (delay > 0) { delay--; return; }
+		if (mc.currentScreen != null && !(mc.currentScreen instanceof InventoryScreen)) return;
+		if (p.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) return;
+		if (p.getHealth() + p.getAbsorptionAmount() > health.get()) return;
+		if (!p.playerScreenHandler.getCursorStack().isEmpty()) return;
+
+		int slot = InvUtil.findScreenSlot(s -> s.isOf(Items.TOTEM_OF_UNDYING));
+		if (slot == -1) return;
+		// кнопка 40 = обмен с левой рукой (как клавиша F над слотом)
+		mc.interactionManager.clickSlot(0, slot, 40, SlotActionType.SWAP, p);
+		delay = delaySetting.asInt();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.util.Hand;
+
+public class PearlThrow extends Feature {
+	private final Setting swapBack = bool("Swap back", true);
+	private final Setting offhandFirst = bool("Offhand first", true);
+
+	public PearlThrow() {
+		super("Pearl Throw", "По бинду мгновенно бросает эндер-жемчуг из хотбара и возвращает прошлый слот.", Category.UTILITY, true);
+	}
+
+	@Override
+	protected void trigger() {
+		ClientPlayerEntity p = mc.player;
+		if (offhandFirst.on() && p.getOffHandStack().isOf(Items.ENDER_PEARL)) {
+			mc.interactionManager.interactItem(p, Hand.OFF_HAND);
+			return;
+		}
+		int slot = InvUtil.findHotbar(s -> s.isOf(Items.ENDER_PEARL));
+		if (slot == -1) {
+			info("§dFantikolistik §cЖемчуг не найден в хотбаре");
+			return;
+		}
+		int prev = InvUtil.selected();
+		InvUtil.select(slot);
+		mc.interactionManager.interactItem(p, Hand.MAIN_HAND);
+		if (swapBack.on()) InvUtil.select(prev);
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import com.fantikolistik.util.Targets;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.decoration.EndCrystalEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+
+public class AutoCrystal extends Feature {
+	private final Setting placeRange = num("Place range", 4.5, 2.0, 6.0, 0.1);
+	private final Setting breakRange = num("Break range", 4.5, 2.0, 6.0, 0.1);
+	private final Setting minDmg = num("Min dmg", 4, 1, 20, 1);
+	private final Setting maxSelf = num("Max self", 6, 1, 20, 1);
+	private final Setting delay = num("Delay", 2, 0, 10, 1);
+	private final Setting targetRange = num("Target range", 12, 4, 20, 1);
+	private final Setting autoSwap = bool("Auto swap", true);
+	private int cd;
+
+	public AutoCrystal() {
+		super("Auto Crystal", "Сам ставит кристалл на обсидиан/бедрок рядом с ближайшим игроком и взрывает его (с проверкой урона по тебе).", Category.COMBAT, false);
+	}
+
+	/** Грубая оценка урона от кристалла (без брони и укрытий). */
+	private static double damage(Vec3d crystal, Entity e) {
+		double d = new Vec3d(e.getX(), e.getY(), e.getZ()).distanceTo(crystal) / 12.0;
+		if (d > 1.0) return 0;
+		double impact = 1.0 - d;
+		return (impact * impact + impact) / 2.0 * 7.0 * 12.0 + 1.0;
+	}
+
+	@Override
+	public void onTick() {
+		ClientPlayerEntity p = mc.player;
+		if (mc.currentScreen != null) return;
+		if (cd > 0) { cd--; return; }
+
+		PlayerEntity target = Targets.nearestPlayer(targetRange.get());
+		if (target == null) return;
+		double hp = p.getHealth() + p.getAbsorptionAmount();
+
+		// 1) Взрываем подходящий кристалл
+		EndCrystalEntity bestCrystal = null;
+		double bestScore = -1;
+		Box area = p.getBoundingBox().expand(breakRange.get() + 1);
+		for (EndCrystalEntity c : mc.world.getEntitiesByClass(EndCrystalEntity.class, area, e -> true)) {
+			if (Targets.reachDist(c) > breakRange.get()) continue;
+			Vec3d pos = new Vec3d(c.getX(), c.getY(), c.getZ());
+			double self = damage(pos, p);
+			if (self > maxSelf.get() || self >= hp - 1) continue;
+			double dmg = damage(pos, target);
+			if (dmg < minDmg.get()) continue;
+			if (dmg > bestScore) {
+				bestScore = dmg;
+				bestCrystal = c;
+			}
+		}
+		if (bestCrystal != null) {
+			mc.interactionManager.attackEntity(p, bestCrystal);
+			p.swingHand(Hand.MAIN_HAND);
+			cd = delay.asInt();
+			return;
+		}
+
+		// 2) Ищем лучшее место для нового кристалла
+		BlockPos origin = p.getBlockPos();
+		int r = (int) Math.ceil(placeRange.get());
+		Vec3d eye = p.getEyePos();
+		BlockPos bestBase = null;
+		double bestPlace = -1000;
+		for (int dx = -r; dx <= r; dx++) {
+			for (int dy = -r; dy <= r; dy++) {
+				for (int dz = -r; dz <= r; dz++) {
+					BlockPos base = origin.add(dx, dy, dz);
+					BlockState st = mc.world.getBlockState(base);
+					if (!st.isOf(Blocks.OBSIDIAN) && !st.isOf(Blocks.BEDROCK)) continue;
+					Vec3d top = new Vec3d(base.getX() + 0.5, base.getY() + 1.0, base.getZ() + 0.5);
+					if (eye.distanceTo(top) > placeRange.get()) continue;
+					BlockPos a1 = base.up();
+					BlockPos a2 = base.up(2);
+					if (!mc.world.getBlockState(a1).isAir() || !mc.world.getBlockState(a2).isAir()) continue;
+					Box box = new Box(a1.getX(), a1.getY(), a1.getZ(), a1.getX() + 1, a1.getY() + 2, a1.getZ() + 1);
+					if (!mc.world.getOtherEntities(null, box).isEmpty()) continue;
+					double self = damage(top, p);
+					if (self > maxSelf.get() || self >= hp - 1) continue;
+					double dmg = damage(top, target);
+					if (dmg < minDmg.get()) continue;
+					double score = dmg - self * 0.5;
+					if (score > bestPlace) {
+						bestPlace = score;
+						bestBase = base.toImmutable();
+					}
+				}
+			}
+		}
+		if (bestBase == null) return;
+
+		// Кристалл в руку
+		Hand hand;
+		if (p.getOffHandStack().isOf(Items.END_CRYSTAL)) {
+			hand = Hand.OFF_HAND;
+		} else {
+			if (!p.getMainHandStack().isOf(Items.END_CRYSTAL)) {
+				if (!autoSwap.on()) return;
+				int slot = InvUtil.findHotbar(s -> s.isOf(Items.END_CRYSTAL));
+				if (slot == -1) return;
+				InvUtil.select(slot);
+			}
+			hand = Hand.MAIN_HAND;
+		}
+
+		Vec3d hit = new Vec3d(bestBase.getX() + 0.5, bestBase.getY() + 1.0, bestBase.getZ() + 0.5);
+		mc.interactionManager.interactBlock(p, hand, new BlockHitResult(hit, Direction.UP, bestBase, false));
+		p.swingHand(hand);
+		cd = delay.asInt();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.feature.Setting;
+import java.util.ArrayList;
+import java.util.List;
+import net.minecraft.client.gui.DrawContext;
+
+public class ModuleList extends Feature {
+	private final Setting y = num("Y", 4, 0, 600, 4);
+	private final Setting right = bool("Right side", true);
+
+	public ModuleList() {
+		super("Module List", "Список включённых функций на экране.", Category.RENDER, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		List<String> names = new ArrayList<>();
+		for (Feature f : FeatureManager.ALL) {
+			if (f.enabled && f != this) names.add(f.name);
+		}
+		names.sort((a, b) -> mc.textRenderer.getWidth(b) - mc.textRenderer.getWidth(a));
+		int w = mc.getWindow().getScaledWidth();
+		int line = 0;
+		for (String n : names) {
+			int tx = right.on() ? w - 4 - mc.textRenderer.getWidth(n) : 4;
+			ctx.drawTextWithShadow(mc.textRenderer, n, tx, y.asInt() + line * 10, 0xFFB44CFF);
+			line++;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.InvUtil;
+import com.fantikolistik.util.Targets;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.util.Hand;
+
+public class AutoSpear extends Feature {
+	private final Setting reach = num("Reach", 4.5, 2.0, 6.0, 0.1);
+	private final Setting hitDelay = num("Hit delay", 1, 0, 5, 1);
+	private final Setting backDelay = num("Back delay", 3, 1, 10, 1);
+	private final Setting swapBack = bool("Swap back", true);
+	private final Setting players = bool("Players", true);
+	private final Setting mobs = bool("Mobs", true);
+
+	private int stage; // 0 = ждём, 1 = копьё в руке, ждём удар, 2 = ждём возврат
+	private int timer;
+	private int prevSlot;
+
+	public AutoSpear() {
+		super("Auto Spear", "По бинду берёт копьё из хотбара, бьёт цель (рывок) и возвращает прошлый предмет.", Category.COMBAT, true);
+	}
+
+	@Override
+	protected void trigger() {
+		if (stage != 0) return;
+		int slot = InvUtil.findHotbar(InvUtil::isSpear);
+		if (slot == -1) {
+			info("§dFantikolistik §cКопьё не найдено в хотбаре");
+			return;
+		}
+		prevSlot = InvUtil.selected();
+		InvUtil.select(slot);
+		timer = hitDelay.asInt();
+		stage = 1;
+	}
+
+	@Override
+	public void onTick() {
+		if (stage == 0) return;
+		ClientPlayerEntity p = mc.player;
+		if (stage == 1) {
+			if (timer-- > 0) return;
+			LivingEntity target = Targets.nearest(reach.get(), players.on(), mobs.on());
+			if (target != null) {
+				mc.interactionManager.attackEntity(p, target);
+			}
+			p.swingHand(Hand.MAIN_HAND);
+			if (!swapBack.on()) { stage = 0; return; }
+			timer = backDelay.asInt();
+			stage = 2;
+		} else {
+			if (timer-- > 0) return;
+			InvUtil.select(prevSlot);
+			stage = 0;
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
+import java.util.Map;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.text.Text;
+
+/**
+ * Время у системных сообщений, фильтр повторов и авто-«gg».
+ * Время и фильтр работают для системных сообщений сервера (не для подписанного чата игроков).
+ */
+public class ChatTweaks extends Feature {
+	private final Setting timestamps = bool("Timestamps", true);
+	private final Setting spam = bool("Spam filter", true);
+	private final Setting autoGg = bool("Auto GG", true);
+	private final Setting ggText = mode("GG text", 0, "gg", "GG", "good game");
+
+	private String lastMsg = "";
+	private long lastTime;
+	private final Map<Integer, Integer> recentHurt = new HashMap<>();
+	private final Map<Integer, Boolean> said = new HashMap<>();
+	private int ticks;
+
+	public ChatTweaks() {
+		super("Chat Tweaks", "Время у сообщений, фильтр повторов и авто-gg, когда игрок, которого ты бил, умер.", Category.UTILITY, false);
+
+		ClientReceiveMessageEvents.ALLOW_GAME.register((message, overlay) -> {
+			if (!enabled || overlay || !spam.on()) return true;
+			String s = message.getString();
+			long now = System.currentTimeMillis();
+			if (s.equals(lastMsg) && now - lastTime < 3000) return false;
+			lastMsg = s;
+			lastTime = now;
+			return true;
+		});
+		ClientReceiveMessageEvents.MODIFY_GAME.register((message, overlay) -> {
+			if (!enabled || overlay || !timestamps.on()) return message;
+			String t = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"));
+			return Text.literal("§7[" + t + "] §r").append(message);
+		});
+	}
+
+	@Override
+	public void onTick() {
+		ticks++;
+		if (!autoGg.on()) return;
+		if (recentHurt.size() > 256) { recentHurt.clear(); said.clear(); }
+		for (PlayerEntity e : mc.world.getPlayers()) {
+			if (e == mc.player || mc.player.distanceTo(e) > 10) continue;
+			int id = e.getId();
+			if (e.hurtTime > 0) recentHurt.put(id, ticks);
+			if (e.isDead() && recentHurt.containsKey(id) && ticks - recentHurt.get(id) < 60 && !said.containsKey(id)) {
+				said.put(id, true);
+				if (mc.player.networkHandler != null) {
+					mc.player.networkHandler.sendChatMessage(ggText.asInt() == 0 ? "gg" : (ggText.asInt() == 1 ? "GG" : "good game"));
+				}
+			}
+			if (!e.isDead()) said.remove(id);
+		}
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import java.util.HashMap;
+import java.util.Map;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraft.text.Text;
+
+/** Считает, сколько тотемов потратил каждый игрок поблизости. */
+public class TotemPops extends Feature {
+	private final Setting chat = bool("Chat message", true);
+	private final Map<Integer, Integer> totems = new HashMap<>();
+	private final Map<Integer, Integer> pops = new HashMap<>();
+
+	public TotemPops() {
+		super("Totem Pops", "Пишет в чат, когда игрок рядом потратил тотем, и считает, сколько их уже было.", Category.COMBAT, false);
+	}
+
+	private static int count(PlayerEntity e) {
+		int n = 0;
+		if (e.getMainHandStack().isOf(Items.TOTEM_OF_UNDYING)) n += e.getMainHandStack().getCount();
+		if (e.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) n += e.getOffHandStack().getCount();
+		return n;
+	}
+
+	@Override
+	public void onTick() {
+		if (totems.size() > 256) { totems.clear(); pops.clear(); }
+		for (PlayerEntity e : mc.world.getPlayers()) {
+			if (e == mc.player) continue;
+			int now = count(e);
+			int before = totems.getOrDefault(e.getId(), now);
+			if (now < before && e.hurtTime > 0 && e.isAlive()) {
+				int total = pops.merge(e.getId(), 1, Integer::sum);
+				if (chat.on()) {
+					mc.player.sendMessage(Text.literal("§dFantikolistik§f: §e" + e.getName().getString() + "§f потратил тотем (всего §c" + total + "§f)"), false);
+				}
+			}
+			totems.put(e.getId(), now);
+		}
+	}
+
+	@Override
+	public void onDisable() {
+		totems.clear();
+		pops.clear();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import com.fantikolistik.util.Projector;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.util.math.Vec3d;
+
+public class DamageNumbers extends Feature {
+	private static final int LIFE = 25;
+	private final Setting range = num("Range", 32, 8, 64, 8);
+	private final Setting heals = bool("Heals", false);
+	private final Setting self = bool("Self", false);
+
+	private static final class Pop {
+		final Vec3d pos;
+		final String text;
+		final int rgb;
+		int age;
+		Pop(Vec3d pos, String text, int rgb) { this.pos = pos; this.text = text; this.rgb = rgb; }
+	}
+
+	private final Map<Integer, Float> lastHp = new HashMap<>();
+	private final List<Pop> pops = new ArrayList<>();
+
+	public DamageNumbers() {
+		super("Damage Numbers", "Всплывающие цифры урона над целью (красные) и лечения (зелёные).", Category.VISUALS, false);
+	}
+
+	@Override
+	public void onTick() {
+		if (lastHp.size() > 512) lastHp.clear();
+		for (Entity e : mc.world.getEntities()) {
+			if (!(e instanceof LivingEntity le) || e instanceof ArmorStandEntity) continue;
+			if (le == mc.player && !self.on()) continue;
+			if (mc.player.distanceTo(e) > range.get()) continue;
+			float hp = le.getHealth();
+			Float prev = lastHp.put(le.getId(), hp);
+			if (prev == null) continue;
+			float d = prev - hp;
+			Vec3d top = new Vec3d(le.getX(), le.getY() + le.getHeight() + 0.2, le.getZ());
+			if (d > 0.2f) pops.add(new Pop(top, String.format(Locale.ROOT, "-%.1f", d), 0xFF5566));
+			else if (d < -0.2f && heals.on()) pops.add(new Pop(top, String.format(Locale.ROOT, "+%.1f", -d), 0x55FF77));
+		}
+		pops.removeIf(p -> ++p.age > LIFE);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		for (Pop p : new ArrayList<>(pops)) {
+			int[] sp = Projector.project(p.pos.add(0, p.age * 0.04, 0));
+			if (sp == null) continue;
+			int alpha = Math.max(0x30, (int) (255 * (1.0 - (double) p.age / LIFE)));
+			int w = mc.textRenderer.getWidth(p.text);
+			ctx.drawTextWithShadow(mc.textRenderer, p.text, sp[0] - w / 2, sp[1], (alpha << 24) | p.rgb);
+		}
+	}
+
+	@Override
+	public void onDisable() {
+		pops.clear();
+		lastHp.clear();
+	}
+}
+
+package com.fantikolistik.feature.impl;
+
+import com.fantikolistik.feature.Feature;
+import com.fantikolistik.feature.Setting;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.network.ClientPlayNetworkHandler;
+import net.minecraft.client.network.PlayerListEntry;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+
+public class InfoHud extends Feature {
+	private final Setting x = num("X", 4, 0, 800, 4);
+	private final Setting y = num("Y", 28, 0, 600, 4);
+	private final Setting fps = bool("FPS", true);
+	private final Setting ping = bool("Ping", true);
+	private final Setting totems = bool("Totems", true);
+
+	public InfoHud() {
+		super("Info HUD", "Показывает FPS, пинг и количество тотемов в инвентаре.", Category.RENDER, false);
+	}
+
+	@Override
+	public void onHud(DrawContext ctx) {
+		int line = 0;
+		if (fps.on()) {
+			ctx.drawTextWithShadow(mc.textRenderer, "FPS: " + mc.getCurrentFps(), x.asInt(), y.asInt() + line * 10, 0xFFFFFFFF);
+			line++;
+		}
+		if (ping.on()) {
+			ClientPlayNetworkHandler nh = mc.getNetworkHandler();
+			PlayerListEntry pe = nh == null ? null : nh.getPlayerListEntry(mc.player.getUuid());
+			int ms = pe == null ? 0 : pe.getLatency();
+			ctx.drawTextWithShadow(mc.textRenderer, "Ping: " + ms + " ms", x.asInt(), y.asInt() + line * 10, 0xFFFFFFFF);
+			line++;
+		}
+		if (totems.on()) {
+			int count = 0;
+			for (int i = 0; i < 36; i++) {
+				ItemStack st = mc.player.getInventory().getStack(i);
+				if (st.isOf(Items.TOTEM_OF_UNDYING)) count += st.getCount();
+			}
+			if (mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) count += mc.player.getOffHandStack().getCount();
+			ctx.drawTextWithShadow(mc.textRenderer, "Totems: " + count, x.asInt(), y.asInt() + line * 10, count == 0 ? 0xFFFF5566 : 0xFFFFD866);
+		}
+	}
+}
+
+package com.fantikolistik.feature;
+
+public class Setting {
+	public final String name;
+	public double value;
+	public final double min, max, step;
+	public final boolean bool;
+	/** Если задано, настройка - переключатель режимов с этими названиями. */
+	public String[] labels;
+
+	public Setting(String name, double value, double min, double max, double step, boolean bool) {
+		this.name = name;
+		this.value = value;
+		this.min = min;
+		this.max = max;
+		this.step = step;
+		this.bool = bool;
+	}
+
+	public double get() { return value; }
+	public int asInt() { return (int) Math.round(value); }
+	public boolean on() { return value > 0.5; }
+
+	/** dir = +1 / -1. Для булевых просто переключает. */
+	public void adjust(int dir) {
+		if (bool) {
+			value = on() ? 0 : 1;
+			return;
+		}
+		if (labels != null) {
+			int n = labels.length;
+			value = ((asInt() + dir) % n + n) % n;
+			return;
+		}
+		double v = value + dir * step;
+		v = Math.round(v * 100.0) / 100.0;
+		value = Math.max(min, Math.min(max, v));
+	}
+
+	public String display() {
+		if (labels != null) return labels[Math.max(0, Math.min(labels.length - 1, asInt()))];
+		if (bool) return on() ? "ON" : "OFF";
+		if (step >= 1) return String.valueOf(asInt());
+		if (step < 0.1) return String.format(java.util.Locale.ROOT, "%.2f", value);
+		return String.format(java.util.Locale.ROOT, "%.1f", value);
+	}
+}
+
+package com.fantikolistik.feature;
+
+import java.util.ArrayList;
+import java.util.List;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.text.Text;
+
+public abstract class Feature {
+	public enum Category {
+		COMBAT("Combat"), UTILITY("Utility"), MOVEMENT("Movement"), RENDER("Render"), VISUALS("Visuals");
+		public final String label;
+		Category(String label) { this.label = label; }
+	}
+
+	protected static final MinecraftClient mc = MinecraftClient.getInstance();
+
+	public final String name;
+	public final String description;
+	public final Category category;
+	/** true = по бинду выполняется действие (а не включается/выключается) */
+	public final boolean action;
+
+	public boolean enabled;
+	public final Bind bind = new Bind(-1, false);
+	public final List<Setting> settings = new ArrayList<>();
+
+	protected Feature(String name, String description, Category category, boolean action) {
+		this.name = name;
+		this.description = description;
+		this.category = category;
+		this.action = action;
+	}
+
+	protected Setting num(String n, double v, double min, double max, double step) {
+		Setting s = new Setting(n, v, min, max, step, false);
+		settings.add(s);
+		return s;
+	}
+
+	protected Setting mode(String n, int def, String... labels) {
+		Setting s = new Setting(n, def, 0, labels.length - 1, 1, false);
+		s.labels = labels;
+		settings.add(s);
+		return s;
+	}
+
+	protected Setting bool(String n, boolean v) {
+		Setting s = new Setting(n, v ? 1 : 0, 0, 1, 1, true);
+		settings.add(s);
+		return s;
+	}
+
+	/** Настройка по имени или null. */
+	public Setting find(String n) {
+		for (Setting s : settings) if (s.name.equals(n)) return s;
+		return null;
+	}
+
+	public void setEnabled(boolean v) {
+		if (v == enabled) return;
+		enabled = v;
+		if (v) onEnable(); else onDisable();
+	}
+
+	/** Вызывается по бинду или кликом по карточке в меню. */
+	public void onPress() {
+		if (action) {
+			trigger();
+		} else {
+			setEnabled(!enabled);
+			info("§dFantikolistik §f" + name + ": " + (enabled ? "§aON" : "§cOFF"));
+		}
+	}
+
+	protected void trigger() {}
+	public void onEnable() {}
+	public void onDisable() {}
+	public void onTick() {}
+	/** Рисование на HUD (вызывается, пока функция включена). */
+	public void onHud(DrawContext ctx) {}
+	/** Вызывается при закрытии игры (чтобы вернуть изменённые настройки). */
+	public void onShutdown() {}
+
+	protected void info(String msg) {
+		if (mc.player != null) mc.player.sendMessage(Text.literal(msg), true);
+	}
+}
+
+package com.fantikolistik.update;
+
+import com.fantikolistik.FantikolistikClient;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.ModContainer;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.text.Text;
+
+/**
+ * Автообновление из GitHub Releases СВОЕГО репозитория.
+ * 1) Проверяет последний релиз. 2) Скачивает jar во временную папку mods/.fantikolistik-update
+ * и сверяет SHA-256 (если GitHub его указал). 3) При выходе из игры заменяет старый jar новым.
+ */
+public final class Updater {
+	// Репозиторий, откуда берутся обновления
+	private static final String OWNER = "pixie7224-ctrl";
+	private static final String REPO = "fantikolistik-1.0.0.jar";
+	private static final String MOD_ID = "fantikolistik";
+
+	private static final String API = "https://api.github.com/repos/" + OWNER + "/" + REPO + "/releases/latest";
+	private static final String ALLOWED_PREFIX = "https://github.com/" + OWNER + "/" + REPO + "/";
+	private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
+
+	private Updater() {}
+
+	public static void check(boolean install, boolean verbose) {
+		if (!RUNNING.compareAndSet(false, true)) return;
+		Thread t = new Thread(() -> {
+			try {
+				run(install, verbose);
+			} catch (Exception e) {
+				FantikolistikClient.LOGGER.warn("Проверка обновлений не удалась: {}", e.toString());
+				if (verbose) chat("§dFantikolistik§f: не удалось проверить обновления.");
+			} finally {
+				RUNNING.set(false);
+			}
+		}, "Fantikolistik-Updater");
+		t.setDaemon(true);
+		t.start();
+	}
+
+	private static void run(boolean install, boolean verbose) throws Exception {
+		String current = currentVersion();
+		if (current == null) return;
+
+		HttpClient client = HttpClient.newBuilder()
+				.followRedirects(HttpClient.Redirect.NORMAL)
+				.connectTimeout(Duration.ofSeconds(10))
+				.build();
+
+		HttpRequest req = HttpRequest.newBuilder(URI.create(API))
+				.header("Accept", "application/vnd.github+json")
+				.header("User-Agent", "Fantikolistik-Updater")
+				.timeout(Duration.ofSeconds(15))
+				.GET().build();
+		HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+		if (resp.statusCode() != 200) {
+			FantikolistikClient.LOGGER.info("Релизов не найдено (HTTP {})", resp.statusCode());
+			if (verbose) chat("§dFantikolistik§f: релизы не найдены.");
+			return;
+		}
+
+		JsonObject rel = JsonParser.parseString(resp.body()).getAsJsonObject();
+		String tag = rel.get("tag_name").getAsString();
+		String latest = tag.startsWith("v") ? tag.substring(1) : tag;
+
+		if (compare(latest, current) <= 0) {
+			if (verbose) chat("§dFantikolistik§f: у тебя последняя версия (" + current + ").");
+			return;
+		}
+
+		JsonObject asset = findJar(rel.getAsJsonArray("assets"));
+		if (asset == null) return;
+		String name = asset.get("name").getAsString();
+		String url = asset.get("browser_download_url").getAsString();
+		if (!url.startsWith(ALLOWED_PREFIX)) {
+			FantikolistikClient.LOGGER.warn("Ссылка не из нашего репозитория, пропускаю: {}", url);
+			return;
+		}
+
+		if (!install) {
+			chat("§dFantikolistik§f: доступна версия §a" + latest + "§f (у тебя " + current + "). Включи настройку Install в Auto Update.");
+			return;
+		}
+
+		Path dir = updateDir();
+		Files.createDirectories(dir);
+		Path done = dir.resolve(name);
+		if (Files.exists(done)) {
+			chat("§dFantikolistik§f: обновление §a" + latest + "§f уже скачано, применится при выходе из игры.");
+			return;
+		}
+
+		chat("§dFantikolistik§f: скачиваю обновление §a" + latest + "§f...");
+		Path tmp = dir.resolve(name + ".part");
+		HttpRequest dlReq = HttpRequest.newBuilder(URI.create(url))
+				.header("User-Agent", "Fantikolistik-Updater")
+				.timeout(Duration.ofMinutes(2))
+				.GET().build();
+		HttpResponse<Path> dl = client.send(dlReq, HttpResponse.BodyHandlers.ofFile(tmp));
+		if (dl.statusCode() != 200) {
+			Files.deleteIfExists(tmp);
+			chat("§dFantikolistik§f: ошибка скачивания (HTTP " + dl.statusCode() + ").");
+			return;
+		}
+
+		JsonElement digest = asset.get("digest");
+		if (digest != null && !digest.isJsonNull() && digest.getAsString().startsWith("sha256:")) {
+			String expected = digest.getAsString().substring("sha256:".length());
+			if (!expected.equalsIgnoreCase(sha256(tmp))) {
+				Files.deleteIfExists(tmp);
+				FantikolistikClient.LOGGER.warn("SHA-256 не совпал, обновление отклонено");
+				chat("§dFantikolistik§f: проверка целостности не пройдена, обновление отменено.");
+				return;
+			}
+		}
+
+		Files.move(tmp, done, StandardCopyOption.REPLACE_EXISTING);
+		chat("§dFantikolistik§f: обновление §a" + latest + "§f скачано, применится при выходе из игры.");
+	}
+
+	/** Вызывается при закрытии игры: ставит скачанное обновление на место старого jar. */
+	public static void applyPending() {
+		try {
+			Path dir = updateDir();
+			if (!Files.isDirectory(dir)) return;
+			Path newJar = null;
+			try (Stream<Path> s = Files.list(dir)) {
+				for (Path p : (Iterable<Path>) s::iterator) {
+					String n = p.getFileName().toString();
+					if (n.endsWith(".jar") && !n.contains("sources")) newJar = p;
+				}
+			}
+			if (newJar == null) return;
+
+			Path oldJar = currentJar();
+			if (oldJar == null) return;
+			Path modsDir = oldJar.getParent();
+			String current = currentVersion();
+			String newName = newJar.getFileName().toString();
+			if (current != null && compare(versionOf(newName), current) <= 0) {
+				Files.deleteIfExists(newJar);
+				return;
+			}
+
+			// Linux/macOS: можно заменить сразу. Windows: файл занят, поэтому делаем это после выхода.
+			try {
+				Files.delete(oldJar);
+				Files.move(newJar, modsDir.resolve(newName), StandardCopyOption.REPLACE_EXISTING);
+				return;
+			} catch (Exception ignored) {
+				// Windows: файл заблокирован
+			}
+
+			if (System.getProperty("os.name", "").toLowerCase().contains("win")) {
+				Path script = dir.resolve("apply-update.bat");
+				String bat = "@echo off\r\n"
+						+ "for /l %%i in (1,1,40) do (\r\n"
+						+ "  del /f /q \"" + oldJar + "\" >nul 2>&1\r\n"
+						+ "  if not exist \"" + oldJar + "\" (\r\n"
+						+ "    move /y \"" + newJar + "\" \"" + modsDir + "\\\" >nul 2>&1\r\n"
+						+ "    goto done\r\n"
+						+ "  )\r\n"
+						+ "  ping -n 3 127.0.0.1 >nul\r\n"
+						+ ")\r\n"
+						+ ":done\r\n"
+						+ "del \"%~f0\"\r\n";
+				Files.writeString(script, bat);
+				new ProcessBuilder("cmd.exe", "/c", "start", "", "/min", script.toString()).start();
+			}
+		} catch (Exception e) {
+			FantikolistikClient.LOGGER.warn("Не удалось применить обновление: {}", e.toString());
+		}
+	}
+
+	// ---------- helpers ----------
+
+	private static Path updateDir() {
+		return FabricLoader.getInstance().getGameDir().resolve("mods").resolve(".fantikolistik-update");
+	}
+
+	private static String currentVersion() {
+		return FabricLoader.getInstance().getModContainer(MOD_ID)
+				.map(c -> c.getMetadata().getVersion().getFriendlyString()).orElse(null);
+	}
+
+	/** Путь к jar, из которого загружен мод (null в среде разработки). */
+	private static Path currentJar() {
+		try {
+			ModContainer c = FabricLoader.getInstance().getModContainer(MOD_ID).orElse(null);
+			if (c == null) return null;
+			List<Path> paths = c.getOrigin().getPaths();
+			if (paths.isEmpty()) return null;
+			Path p = paths.get(0);
+			return (Files.isRegularFile(p) && p.toString().endsWith(".jar")) ? p : null;
+		} catch (Exception e) {
+			return null;
+		}
+	}
+
+	private static JsonObject findJar(JsonArray assets) {
+		if (assets == null) return null;
+		for (JsonElement el : assets) {
+			JsonObject a = el.getAsJsonObject();
+			String n = a.get("name").getAsString();
+			if (n.endsWith(".jar") && !n.contains("sources")) return a;
+		}
+		return null;
+	}
+
+	private static String sha256(Path file) throws Exception {
+		MessageDigest md = MessageDigest.getInstance("SHA-256");
+		try (InputStream in = Files.newInputStream(file)) {
+			byte[] buf = new byte[8192];
+			int r;
+			while ((r = in.read(buf)) > 0) md.update(buf, 0, r);
+		}
+		return HexFormat.of().formatHex(md.digest());
+	}
+
+	private static String versionOf(String fileName) {
+		String s = fileName.replace(".jar", "");
+		int i = s.indexOf('-');
+		return i >= 0 ? s.substring(i + 1) : s;
+	}
+
+	static int compare(String a, String b) {
+		int[] x = parts(a), y = parts(b);
+		for (int i = 0; i < Math.max(x.length, y.length); i++) {
+			int xi = i < x.length ? x[i] : 0, yi = i < y.length ? y[i] : 0;
+			if (xi != yi) return Integer.compare(xi, yi);
+		}
+		return 0;
+	}
+
+	private static int[] parts(String v) {
+		String[] s = v.split("[^0-9]+");
+		return java.util.Arrays.stream(s).filter(t -> !t.isEmpty()).mapToInt(Integer::parseInt).toArray();
+	}
+
+	private static void chat(String msg) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		mc.execute(() -> {
+			if (mc.player != null) mc.player.sendMessage(Text.literal(msg), false);
+		});
+	}
+}
+
+package com.fantikolistik.command;
+
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.argument;
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
+
+import com.fantikolistik.feature.FeatureManager;
+import com.fantikolistik.util.Friends;
+import com.fantikolistik.util.WaypointStore;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.text.Text;
+
+/** Команды: /friend, /wp, /profile (работают только на клиенте). */
+public final class ModCommands {
+	private ModCommands() {}
+
+	private static final String P = "§dFantikolistik§f: ";
+
+	public static void register() {
+		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
+
+			dispatcher.register(literal("friend")
+					.then(literal("add").then(argument("name", StringArgumentType.word()).executes(ctx -> {
+						String n = StringArgumentType.getString(ctx, "name");
+						ctx.getSource().sendFeedback(Text.literal(P + (Friends.add(n) ? "друг добавлен: §a" + n : "уже в списке: " + n)));
+						return 1;
+					})))
+					.then(literal("remove").then(argument("name", StringArgumentType.word()).executes(ctx -> {
+						String n = StringArgumentType.getString(ctx, "name");
+						ctx.getSource().sendFeedback(Text.literal(P + (Friends.remove(n) ? "удалён: §c" + n : "нет такого друга: " + n)));
+						return 1;
+					})))
+					.then(literal("list").executes(ctx -> {
+						ctx.getSource().sendFeedback(Text.literal(P + "друзья: " + (Friends.list().isEmpty() ? "пусто" : String.join(", ", Friends.list()))));
+						return 1;
+					})));
+
+			dispatcher.register(literal("wp")
+					.then(literal("add").then(argument("name", StringArgumentType.word()).executes(ctx -> {
+						MinecraftClient mc = MinecraftClient.getInstance();
+						if (mc.player == null || mc.world == null) return 0;
+						String n = StringArgumentType.getString(ctx, "name");
+						String dim = mc.world.getRegistryKey().getValue().toString();
+						WaypointStore.add(new WaypointStore.Waypoint(n, mc.player.getX(), mc.player.getY(), mc.player.getZ(), dim));
+						ctx.getSource().sendFeedback(Text.literal(P + "точка сохранена: §a" + n));
+						return 1;
+					})))
+					.then(literal("del").then(argument("name", StringArgumentType.word()).executes(ctx -> {
+						String n = StringArgumentType.getString(ctx, "name");
+						ctx.getSource().sendFeedback(Text.literal(P + (WaypointStore.remove(n) ? "точка удалена: §c" + n : "нет такой точки: " + n)));
+						return 1;
+					})))
+					.then(literal("list").executes(ctx -> {
+						StringBuilder sb = new StringBuilder();
+						for (WaypointStore.Waypoint w : WaypointStore.all()) {
+							sb.append(w.name()).append(" (").append((int) w.x()).append(" ").append((int) w.y()).append(" ").append((int) w.z()).append(")  ");
+						}
+						ctx.getSource().sendFeedback(Text.literal(P + (sb.length() == 0 ? "точек нет" : sb.toString())));
+						return 1;
+					})));
+
+			dispatcher.register(literal("profile")
+					.then(literal("save").then(argument("name", StringArgumentType.word()).executes(ctx -> {
+						String n = StringArgumentType.getString(ctx, "name");
+						ctx.getSource().sendFeedback(Text.literal(P + (FeatureManager.saveProfile(n) ? "профиль сохранён: §a" + n : "имя может содержать только буквы, цифры, _ и -")));
+						return 1;
+					})))
+					.then(literal("load").then(argument("name", StringArgumentType.word()).executes(ctx -> {
+						String n = StringArgumentType.getString(ctx, "name");
+						ctx.getSource().sendFeedback(Text.literal(P + (FeatureManager.loadProfile(n) ? "профиль загружен: §a" + n : "профиль не найден: " + n)));
+						return 1;
+					})))
+					.then(literal("list").executes(ctx -> {
+						ctx.getSource().sendFeedback(Text.literal(P + "профили: " + (FeatureManager.listProfiles().isEmpty() ? "нет" : String.join(", ", FeatureManager.listProfiles()))));
+						return 1;
+					})));
+		});
+	}
+}
+
+package com.fantikolistik.compat;
+
+import com.fantikolistik.gui.ClickGuiScreen;
+import com.terraformersmc.modmenu.api.ConfigScreenFactory;
+import com.terraformersmc.modmenu.api.ModMenuApi;
+
+public class ModMenuIntegration implements ModMenuApi {
+	@Override
+	public ConfigScreenFactory<?> getModConfigScreenFactory() {
+		return parent -> new ClickGuiScreen(parent);
+	}
+}
+
+{
+  "schemaVersion": 1,
+  "id": "fantikolistik",
+  "version": "${version}",
+  "name": "Fantikolistik",
+  "description": "Клиентский мод: AutoTotem, KillAura, AutoSpear, AutoCrystal, AutoMace и утилиты. Меню: Shift+X.",
+  "authors": ["Ты"],
+  "license": "MIT",
+  "icon": "assets/fantikolistik/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.fantikolistik.FantikolistikClient"],
+    "modmenu": ["com.fantikolistik.compat.ModMenuIntegration"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
+
+{"texture": {"blur": true, "clamp": true}}
+{"texture": {"blur": true, "clamp": true}}
+{"texture": {"blur": true, "clamp": true}}
+{"texture": {"blur": true, "clamp": true}}
